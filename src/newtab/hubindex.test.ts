@@ -113,3 +113,39 @@ test("loads old rows, validates each optional field, and refreshes a pre-metadat
     else Reflect.deleteProperty(globalThis, "chrome");
   }
 });
+
+test("has no built-in index path and carries over the source an older install already used", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  const sourceUrl = "file:///C:/fixture/carry-over/mobile/search.json";
+  const fetched: string[] = [];
+  const stub = (store: Record<string, unknown>) => Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: { storage: { local: {
+      get: async () => store,
+      set: async (record: Record<string, unknown>) => { Object.assign(store, record); }
+    } } }
+  });
+  try {
+    globalThis.fetch = async (url) => { fetched.push(String(url)); return new Response(JSON.stringify([row(1)])); };
+    stub({});
+    assert.equal(await api.loadHubIndex(), null);
+    assert.deepEqual(fetched, []);
+
+    const store: Record<string, unknown> = {
+      [api.HUB_INDEX_CACHE_KEY]: { version: 2, sourceUrl, fetchedAt: Date.now() - 7 * 60 * 60 * 1000, rows: [] }
+    };
+    stub(store);
+    const snapshot = await api.loadHubIndex();
+    assert.equal(snapshot?.sourceUrl, sourceUrl);
+    assert.deepEqual(fetched, [sourceUrl]);
+    assert.deepEqual(store[api.HUB_INDEX_SETTINGS_KEY], { sourceUrl });
+
+    stub({ [api.HUB_INDEX_CACHE_KEY]: { version: 2, sourceUrl: "https://example.com/search.json", fetchedAt: Date.now(), rows: [] } });
+    assert.equal(await api.loadHubIndex(), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalChrome) Object.defineProperty(globalThis, "chrome", originalChrome);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});

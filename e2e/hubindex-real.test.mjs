@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
-  DEFAULT_HUB_INDEX_URL,
   groupHubIndexMatches,
   hubIndexIdentityFromPath,
   hubIndexRowUrl,
@@ -14,7 +15,7 @@ import {
 import { buildHubBrowseIndex, filterHubTree, hubMonth, readHubTree, scopeHubBrowse } from "../src/newtab/hubtree.ts";
 
 test("reads the real local hub index and applies the default browse and search rules", async () => {
-  const source = new URL(DEFAULT_HUB_INDEX_URL);
+  const source = pathToFileURL(join(process.env.LOCALAPPDATA ?? "", "AIHtmlHubMirror", "mobile", "search.json"));
   const bytes = await readFile(source);
   const raw = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
   const originalFetch = globalThis.fetch;
@@ -23,7 +24,7 @@ test("reads the real local hub index and applies the default browse and search r
   try {
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
-      value: { storage: { local: { get: async () => ({}), set: async () => {} } } }
+      value: { storage: { local: { get: async () => ({ "hubIndex:settings": { sourceUrl: source.href } }), set: async () => {} } } }
     });
     globalThis.fetch = async (url) => {
       assert.equal(url, source.href);

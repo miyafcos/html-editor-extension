@@ -39,7 +39,8 @@ interface HubIndexSettings {
 
 export const HUB_INDEX_CACHE_KEY = "hubIndex";
 export const HUB_INDEX_SETTINGS_KEY = "hubIndex:settings";
-export const DEFAULT_HUB_INDEX_URL = "file:///C:/Users/miyaz/AppData/Local/AIHtmlHubMirror/mobile/search.json";
+// No built-in index location: the published build must not carry anyone's file path. An install that
+// already loaded an index keeps it through the cache's source, which loadHubIndex saves as a setting.
 const HUB_INDEX_TTL_MS = 6 * 60 * 60 * 1000;
 // Older caches were projected without rank, source and version metadata.
 const HUB_INDEX_CACHE_VERSION = 2;
@@ -143,14 +144,18 @@ function allowedFileUrl(value: string): string | null {
   }
 }
 
-function readSourceUrl(settings: unknown): string | null {
+function readSourceUrl(settings: unknown, cache?: unknown): string | null {
   const configured = settings && typeof settings === "object"
     ? (settings as HubIndexSettings).sourceUrl
     : undefined;
-  const candidate = typeof configured === "string" && configured.trim()
-    ? configured.trim()
-    : DEFAULT_HUB_INDEX_URL;
-  return allowedFileUrl(candidate);
+  if (typeof configured === "string" && configured.trim()) return allowedFileUrl(configured.trim());
+  const remembered = cache && typeof cache === "object" ? (cache as Partial<HubIndexCache>).sourceUrl : undefined;
+  return typeof remembered === "string" && remembered.trim() ? allowedFileUrl(remembered.trim()) : null;
+}
+
+function hasConfiguredSource(settings: unknown): boolean {
+  const configured = settings && typeof settings === "object" ? (settings as HubIndexSettings).sourceUrl : undefined;
+  return typeof configured === "string" && Boolean(configured.trim());
 }
 
 export function isHubIndexSnapshotFresh(snapshot: HubIndexSnapshot, now = Date.now()): boolean {
@@ -189,8 +194,15 @@ async function fetchHubIndex(sourceUrl: string): Promise<HubIndexSnapshot> {
 export async function loadHubIndex(): Promise<HubIndexSnapshot | null> {
   try {
     const stored = await chrome.storage.local.get([HUB_INDEX_SETTINGS_KEY, HUB_INDEX_CACHE_KEY]);
-    const sourceUrl = readSourceUrl(stored[HUB_INDEX_SETTINGS_KEY]);
+    const sourceUrl = readSourceUrl(stored[HUB_INDEX_SETTINGS_KEY], stored[HUB_INDEX_CACHE_KEY]);
     if (!sourceUrl) return null;
+    if (!hasConfiguredSource(stored[HUB_INDEX_SETTINGS_KEY])) {
+      try {
+        await chrome.storage.local.set({ [HUB_INDEX_SETTINGS_KEY]: { sourceUrl } });
+      } catch {
+        // The cache still names the source until a later load can save it.
+      }
+    }
     const remembered = sessionSnapshots.get(sourceUrl);
     if (remembered && isHubIndexSnapshotFresh(remembered)) return remembered;
     sessionSnapshots.delete(sourceUrl);
@@ -314,7 +326,7 @@ export function groupHubIndexMatches(
 
 export function findHubIndexRowById(snapshot: unknown, id: string, settings?: unknown): HubIndexRow | null {
   if (!/^[0-9a-f]{12}$/i.test(id) || !snapshot || typeof snapshot !== "object") return null;
-  const sourceUrl = readSourceUrl(settings);
+  const sourceUrl = readSourceUrl(settings, snapshot);
   const cache = snapshot as Partial<HubIndexCache>;
   if (!sourceUrl || cache.sourceUrl !== sourceUrl || !isHubIndexSnapshotFresh(cache as HubIndexSnapshot)) return null;
   const rows = cache.rows;

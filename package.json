@@ -1,7 +1,7 @@
 {
   "name": "html-editor-extension",
   "private": true,
-  "version": "0.22.0",
+  "version": "0.22.1",
   "type": "module",
   "description": "散らかったタブと手元のHTML・PDFを、新しいタブ1枚にまとめる。開いたものは自動で棚に並び、探す・まとめる・その場で直すまで。すべて端末内で完結。",
   "scripts": {

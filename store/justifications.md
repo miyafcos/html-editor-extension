@@ -42,19 +42,18 @@ Three things this override deliberately does NOT do:
 ## Host permission justification — `<all_urls>`
 
 The editor and the catalog have to work on whatever HTML document the user
-chooses to open. In practice that means `file:///` paths on the user's own disk,
-plus HTML pages served from arbitrary hosts — local dev servers, intranet
-report servers, static site previews. There is no fixed list of hosts that would
-cover this, because the whole point is that the user decides which document to
-work on.
+chooses to open: `file:///` paths on the user's own disk, plus HTML pages from
+arbitrary hosts (local dev servers, intranet report servers, static site
+previews). No fixed host list covers this, because the user decides which
+document to work on.
 
 The extension acts only on documents the user explicitly opens or explicitly
 chooses to edit. It does not read, collect, or transmit page content from sites
-the user is merely browsing, and it sends nothing to any remote server. Apart
-from fetching the documents the user opened, the only request it originates is
-an optional one to the loopback address `http://127.0.0.1:8993` on the user's
-own computer, to save tag edits when the user runs a companion catalog server
-there. Loopback traffic never leaves the device.
+the user is merely browsing, and sends nothing to any remote server. Besides
+fetching the documents the user opened, its only request is an optional one to
+the loopback address `http://127.0.0.1:8993`, to save tag edits when the user
+runs a companion catalog server on their own computer. Loopback traffic never
+leaves the device.
 
 The content script is already narrowed beyond `<all_urls>`: it is injected only
 into `file:///*`, `*://*/*.html*` and `*://*/*.htm*`.

@@ -1,0 +1,10 @@
+{
+  "esPath": "C:\\Program Files\\Everything\\es.exe",
+  "allowedRoots": ["C:\\Users\\<user>\\Documents"],
+  "deniedRoots": ["G:\\"],
+  "allowNetworkVolumes": false,
+  "allowRemovableVolumes": false,
+  "maxResults": 50,
+  "sizeFormat": 1,
+  "dateFormat": 3
+}

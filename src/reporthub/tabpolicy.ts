@@ -101,6 +101,8 @@ export interface CloseCandidateTab {
   windowId: number;
   groupId: number;
   lastAccessed?: number;
+  title?: string;
+  favIconUrl?: string;
 }
 
 export function closeProtectionReason(
@@ -226,10 +228,78 @@ export function planDuplicateClose(
   return result;
 }
 
+export interface CloseAllPlan {
+  close: CloseCandidateTab[];
+  protectedTabs: { tab: CloseCandidateTab; reason: CloseProtection }[];
+}
+
+/**
+ * Builds a deterministic close-all plan for the current window and kind scope.
+ * Protected tabs stay open; everything else in scope is closed.
+ */
+export function planCloseAll(
+  tabs: readonly CloseCandidateTab[],
+  ctx: DuplicatePlanContext
+): CloseAllPlan {
+  const close: CloseCandidateTab[] = [];
+  const protectedTabs: { tab: CloseCandidateTab; reason: CloseProtection }[] = [];
+  for (const tab of tabs) {
+    const kind = classifyKind(tab.url);
+    if (!kind || (ctx.kindScope !== "all" && kind !== ctx.kindScope)) continue;
+    const reason = closeProtectionReason(tab, {
+      hubTabId: ctx.hubTabId,
+      ownedGroupIds: ctx.ownedGroupIds,
+      editing: ctx.editingByTabId.get(tab.id) ?? "unknown"
+    });
+    if (reason) protectedTabs.push({ tab, reason });
+    else close.push(tab);
+  }
+  return { close, protectedTabs };
+}
+
+export function isBlankHubUrl(url: string, hubPageUrl: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "chrome:" && parsed.hostname === "newtab") return true;
+    const hub = new URL(hubPageUrl);
+    return parsed.origin === hub.origin && parsed.pathname === hub.pathname;
+  } catch {
+    return false;
+  }
+}
+
+export interface BlankHubCloseContext {
+  hubTabId: number;
+  hubPageUrl: string;
+  ownedGroupIds?: ReadonlySet<number>;
+  editingByTabId?: ReadonlyMap<number, "yes" | "no" | "unknown">;
+}
+
+/**
+ * Other hub / new-tab pages in the same window. Reuses closeProtectionReason so
+ * the active tab, a tab mid-navigation, and tabs in a user-made group stay open.
+ */
+export function planBlankHubClose(
+  tabs: readonly CloseCandidateTab[],
+  ctx: BlankHubCloseContext
+): CloseCandidateTab[] {
+  const ownedGroupIds = ctx.ownedGroupIds ?? new Set<number>();
+  return tabs.filter((tab) => {
+    if (!isBlankHubUrl(tab.url, ctx.hubPageUrl)) return false;
+    return closeProtectionReason(tab, {
+      hubTabId: ctx.hubTabId,
+      ownedGroupIds,
+      editing: ctx.editingByTabId?.get(tab.id) ?? "no"
+    }) === null;
+  });
+}
+
 export interface OperationResult {
   changed: number;
   skipped: { reason: string; count: number }[];
   failed: { tabId: number; reason: string }[];
+  closeSetId?: string;
+  blankClosed?: number;
 }
 
 export function emptyResult(): OperationResult {

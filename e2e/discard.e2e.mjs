@@ -86,6 +86,9 @@ const chrome = spawn(
     `--remote-debugging-port=${PORT}`,
     "--no-first-run",
     "--no-default-browser-check",
+    // Never show the test browser on the operator's screen: a headed window
+    // covers what they are reading and steals keyboard focus (2026-09-02).
+    "--headless=new",
     "--window-size=1250,950",
     "about:blank"
   ],
@@ -261,7 +264,11 @@ try {
   const organizeResult = await evalIn(
     cdp,
     controlSession,
-    "chrome.runtime.sendMessage({ type: 'organize-tabs', collapse: true })"
+    `(async () => {
+      const controlTab = await chrome.tabs.getCurrent();
+      await chrome.tabs.update(controlTab.id, { active: true });
+      return chrome.runtime.sendMessage({ type: 'organize-tabs', collapse: true });
+    })()`
   );
   const collapsedState = await waitFor(() =>
     evalIn(

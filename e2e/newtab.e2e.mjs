@@ -1,10 +1,12 @@
 // HTML Hub new-tab E2E (CDP, zero dependencies, Node 24 WebSocket).
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { HUB_INDEX_CACHE_KEY, HUB_INDEX_SETTINGS_KEY } from "../src/newtab/hubindex.ts";
-import { S } from "../src/newtab/strings.ts";
+import { formatPreviewSize, S } from "../src/newtab/strings.ts";
+import { hubTagMockScript, treeFixture, verifyHubTreeFlow } from "./hub-tree-flow.mjs";
 
 const CHROME = "C:/Users/miyaz/tools/chrome-for-testing/chrome/win64-150.0.7871.115/chrome-win64/chrome.exe";
 const DIST = "C:/Users/miyaz/html-editor-extension/dist";
@@ -21,13 +23,14 @@ const V013_DENSE_RENDER_BASELINE_MS = 345.9;
 const V014_HUB_INDEX_RENDER_BASELINE_MS = 368.7;
 
 const HUB_INDEX_SMALL_PATH = join(PROFILE, "hub-index-small", "mobile", "search.json");
+const SINGLE_VISIT_PATH = join(PROFILE, "single-visit.html");
 const HUB_INDEX_PERF_PATH = join(PROFILE, "hub-index-perf", "mobile", "search.json");
 const HUB_INDEX_MISSING_PATH = join(PROFILE, "hub-index-missing", "mobile", "search.json");
 const HUB_INDEX_SMALL_URL = pathToFileURL(HUB_INDEX_SMALL_PATH).href;
 const HUB_INDEX_PERF_URL = pathToFileURL(HUB_INDEX_PERF_PATH).href;
 const HUB_INDEX_MISSING_URL = pathToFileURL(HUB_INDEX_MISSING_PATH).href;
 
-function hubIndexFixtureRow({ id, title, description = "", category = "FixtureCase", tags = [], prefix = "report" }) {
+function hubIndexFixtureRow({ id, title, description = "", category = "FixtureCase", tags = [], prefix = "report", ...metadata }) {
   return {
     i: id,
     t: title,
@@ -38,7 +41,8 @@ function hubIndexFixtureRow({ id, title, description = "", category = "FixtureCa
     p: `docs/${prefix}__${id}.html`,
     f: false,
     g: tags,
-    s: "fixture"
+    s: "fixture",
+    ...metadata
   };
 }
 
@@ -49,7 +53,12 @@ const HUB_INDEX_FIXTURE_IDS = {
   dedupControl: "444444444444",
   unifiedA: "555555555555",
   unifiedB: "666666666666",
-  otherCase: "777777777777"
+  otherCase: "777777777777",
+  groupLatest: "101010101010",
+  groupFirst: "101010101011",
+  groupMiddle: "101010101012",
+  disposable: "202020202020",
+  converted: "202020202021"
 };
 const hubIndexSmallRows = [
   hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.description, title: "Description-only document", description: "The hidden descneedle appears only in this description." }),
@@ -59,7 +68,21 @@ const hubIndexSmallRows = [
   hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.unifiedA, title: "casefilter unified one", category: "UnifiedCase" }),
   hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.unifiedB, title: "casefilter unified two", category: "UnifiedCase", tags: ["one", "two", "three", "four"] }),
   hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.otherCase, title: "casefilter other", category: "OtherCase" }),
-  ...Array.from({ length: 43 }, (_, index) => {
+  hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.groupLatest, title: "Versioned material", gk: "versions", gn: 3 }),
+  hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.groupFirst, title: "Versioned material", description: "revision Ａ1 memo", gk: "versions", gl: false, m: "2026-08-20T00:00:00+09:00" }),
+  hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.groupMiddle, title: "Versioned material", gk: "versions", gl: false, m: "2026-08-25T00:00:00+09:00" }),
+  hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.disposable, title: "hiddenneedle disposable", r: "disposable" }),
+  hubIndexFixtureRow({ id: HUB_INDEX_FIXTURE_IDS.converted, title: "hiddenneedle converted", k: "converted" }),
+  hubIndexFixtureRow({ id: treeFixture.a, title: treeFixture.titleA, description: "サンプル 第2回",
+    category: treeFixture.category, tags: [treeFixture.tagA, treeFixture.tagB], s: treeFixture.sourceA, m: "2026-12-06T13:00:00+09:00" }),
+  hubIndexFixtureRow({ id: treeFixture.b, title: treeFixture.titleB, description: "サンプル 第2回",
+    category: treeFixture.category, tags: [treeFixture.tagA], s: treeFixture.sourceB, m: "2026-12-07T13:00:00+09:00",
+    gk: "tree-fixture", gn: 2 }),
+  hubIndexFixtureRow({ id: treeFixture.c, title: treeFixture.titleC, description: "サンプル 第2回",
+    category: treeFixture.category, tags: [treeFixture.tagA, treeFixture.tagB], s: treeFixture.sourceB, m: "2026-11-28T13:00:00+09:00" }),
+  hubIndexFixtureRow({ id: treeFixture.version, title: "スライド確認 旧版", tags: ["情報Ⅰ", "SaitamaⅤ"],
+    category: treeFixture.category, s: treeFixture.sourceB, m: "2026-10-02T13:00:00+09:00", gk: "tree-fixture", gl: false }),
+  ...Array.from({ length: 143 }, (_, index) => {
     const id = (0x800000 + index).toString(16).padStart(12, "0");
     return hubIndexFixtureRow({ id, title: `capneedle result ${String(index).padStart(2, "0")}`, category: "CapCase", prefix: `cap-${index}` });
   })
@@ -72,6 +95,7 @@ mkdirSync(dirname(HUB_INDEX_SMALL_PATH), { recursive: true });
 mkdirSync(dirname(HUB_INDEX_PERF_PATH), { recursive: true });
 writeFileSync(HUB_INDEX_SMALL_PATH, JSON.stringify(hubIndexSmallRows), "utf8");
 writeFileSync(HUB_INDEX_PERF_PATH, JSON.stringify(hubIndexPerfRows), "utf8");
+writeFileSync(SINGLE_VISIT_PATH, "<!doctype html><title>One HTML visit</title>", "utf8");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -141,12 +165,6 @@ function check(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
 }
 
-function stopResidualChromeForTesting() {
-  const escaped = CHROME.replaceAll("/", "\\").replaceAll("'", "''");
-  const script = `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${escaped}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
-  spawnSync("powershell.exe", ["-NoProfile", "-Command", script], { stdio: "ignore" });
-}
-
 async function attach(cdp, targetId) {
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
   await cdp.send("Runtime.enable", {}, sessionId);
@@ -193,12 +211,17 @@ async function openTab(cdp, controlSession, url, active = false) {
   return tab.id;
 }
 
-async function openHub(cdp, control, extensionId, { initScript = "" } = {}) {
+async function openHub(cdp, control, extensionId, {
+  initScript = "",
+  nativeScript = localSearchNativeMockScript()
+} = {}) {
   void control;
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  await cdp.send("Target.activateTarget", { targetId });
   const sessionId = await attach(cdp, targetId);
   await cdp.send("Page.enable", {}, sessionId);
-  if (initScript) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript }, sessionId);
+  const combinedInitScript = `${nativeScript}\n${hubTagMockScript()}\n${initScript}`;
+  if (combinedInitScript) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: combinedInitScript }, sessionId);
   await cdp.send("Page.navigate", { url: "chrome://newtab/" }, sessionId);
   const ready = await waitFor(() =>
     evalIn(
@@ -258,6 +281,9 @@ function chromeArgs(port) {
     `--remote-debugging-port=${port}`,
     "--no-first-run",
     "--no-default-browser-check",
+    // Never show the test browser on the operator's screen: a headed window
+    // covers what they are reading and steals keyboard focus (2026-09-02).
+    "--headless=new",
     "--window-size=1440,1000",
     "about:blank"
   ];
@@ -333,8 +359,11 @@ async function resetHubFixture(cdp, controlSession, { clearRules = false, closeT
     `(async () => {
       localStorage.removeItem('tabhub:layout');
       const all = await chrome.storage.local.get(null);
-      const keys = Object.keys(all).filter((key) => key.startsWith('entry:') || key.startsWith('excerpt:') || key === 'index:newtab' || key === 'index:panel' || key === ${JSON.stringify(HUB_INDEX_CACHE_KEY)}${clearRules ? " || key === 'serviceRules'" : ""});
+      const keys = Object.keys(all).filter((key) => key.startsWith('entry:') || key.startsWith('excerpt:') || key.startsWith('excerpt2:') || key.startsWith('closeset:') || key.startsWith('tabset:') || key === 'index:newtab' || key === 'index:panel' || key === ${JSON.stringify(HUB_INDEX_CACHE_KEY)}${clearRules ? " || key === 'serviceRules'" : ""});
       if (keys.length) await chrome.storage.local.remove(keys);
+      const settingsGot = await chrome.storage.local.get('settings');
+      const settings = settingsGot.settings && typeof settingsGot.settings === 'object' ? settingsGot.settings : {};
+      await chrome.storage.local.set({ settings: { ...settings, kindScope: 'all' } });
       ${closeTabs ? "const current = await chrome.tabs.getCurrent(); const tabs = await chrome.tabs.query({}); const ids = tabs.filter((tab) => tab.id !== current.id && !tab.url?.startsWith('chrome://')).map((tab) => tab.id); if (ids.length) await chrome.tabs.remove(ids);" : ""}
       return true;
     })()`
@@ -351,6 +380,21 @@ async function setSearchQuery(cdp, sessionId, value) {
       setter.call(input, ${JSON.stringify(value)});
       input.dispatchEvent(new Event('input', { bubbles: true }));
       return input.value;
+    })()`,
+    1
+  );
+}
+
+async function setTabstripScope(cdp, sessionId, value) {
+  return evalIn(
+    cdp,
+    sessionId,
+    `(() => {
+      const select = document.querySelector('[data-testid="tabstrip-scope"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, ${JSON.stringify(value)});
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return select.value;
     })()`,
     1
   );
@@ -374,6 +418,155 @@ function hubIndexSpyScript(urls) {
     };
     addEventListener('error', (event) => globalThis.__hubIndexErrors.push(String(event.error ?? event.message)));
     addEventListener('unhandledrejection', (event) => globalThis.__hubIndexErrors.push(String(event.reason)));
+  })();`;
+}
+
+function localSearchNativeMockScript(input = {}) {
+  const scenario = {
+    engineState: "ready",
+    disconnect: false,
+    helloDelayMs: 0,
+    cancelDelayMs: 0,
+    queries: {},
+    actStateByNeedle: {},
+    defaultActState: "revealed",
+    ...input
+  };
+  return `(() => {
+    if (!globalThis.chrome?.runtime) return;
+    const scenario = ${JSON.stringify(scenario)};
+    const state = globalThis.__localNative = {
+      installed: false,
+      hostNames: [],
+      sent: [],
+      responses: [],
+      connections: 0,
+      errors: []
+    };
+    const clone = (value) => JSON.parse(JSON.stringify(value));
+    const createEvent = () => {
+      const listeners = new Set();
+      return {
+        addListener(listener) { listeners.add(listener); },
+        removeListener(listener) { listeners.delete(listener); },
+        dispatch(value) { for (const listener of [...listeners]) listener(value); }
+      };
+    };
+    const respond = (port, message, delay = 0) => setTimeout(() => {
+      state.responses.push(clone(message));
+      port.onMessage.dispatch(message);
+    }, delay);
+    const disconnectUnavailable = (port) => {
+      const runtime = chrome.runtime;
+      const previous = Object.getOwnPropertyDescriptor(runtime, 'lastError');
+      try {
+        Object.defineProperty(runtime, 'lastError', {
+          configurable: true,
+          value: { message: 'Specified native messaging host not found.' }
+        });
+        port.onDisconnect.dispatch(port);
+      } catch (error) {
+        state.errors.push(String(error));
+        port.onDisconnect.dispatch(port);
+      } finally {
+        try {
+          if (previous) Object.defineProperty(runtime, 'lastError', previous);
+          else delete runtime.lastError;
+        } catch (error) {
+          state.errors.push(String(error));
+        }
+      }
+    };
+    const fakeConnectNative = (hostName) => {
+      state.hostNames.push(hostName);
+      state.connections += 1;
+      const port = {
+        name: hostName,
+        onMessage: createEvent(),
+        onDisconnect: createEvent(),
+        disconnect() { port.onDisconnect.dispatch(port); },
+        postMessage(message) {
+          state.sent.push({ ...clone(message), at: performance.now() });
+          if (message.op === 'hello') {
+            if (scenario.disconnect) {
+              setTimeout(() => disconnectUnavailable(port), scenario.helloDelayMs ?? 0);
+            } else {
+              respond(port, {
+                requestId: message.requestId,
+                ok: true,
+                op: 'hello',
+                protocol: 1,
+                hostVersion: 'e2e',
+                engine: { state: scenario.engineState }
+              }, scenario.helloDelayMs ?? 0);
+            }
+            return;
+          }
+          if (message.op === 'cancel') {
+            respond(port, { requestId: message.requestId, ok: true, op: 'cancel', cancelled: true }, scenario.cancelDelayMs ?? 0);
+            return;
+          }
+          const definition = scenario.queries[message.query] ?? { pages: [[]], total: 0 };
+          const delay = message.cursor
+            ? (definition.moreDelayMs ?? definition.delayMs ?? 0)
+            : (definition.delayMs ?? 0);
+          if (message.op === 'search') {
+            if (definition.errorState) {
+              respond(port, { requestId: message.requestId, ok: false, op: 'search', state: definition.errorState }, delay);
+              return;
+            }
+            const pageIndex = message.cursor ? Math.floor(Number(message.cursor) / 20) : 0;
+            const pages = definition.pages ?? [[]];
+            respond(port, {
+              requestId: message.requestId,
+              ok: true,
+              op: 'search',
+              results: pages[pageIndex] ?? [],
+              nextCursor: pageIndex + 1 < pages.length ? String((pageIndex + 1) * 20) : null
+            }, delay);
+            return;
+          }
+          if (message.op === 'count') {
+            if (definition.errorState) {
+              respond(port, { requestId: message.requestId, ok: false, op: 'count', state: definition.errorState }, delay);
+            } else {
+              respond(port, {
+                requestId: message.requestId,
+                ok: true,
+                op: 'count',
+                total: { kind: 'exact', value: definition.total ?? 0 }
+              }, delay);
+            }
+            return;
+          }
+          if (message.op === 'act') {
+            const target = String(message.path ?? message.resultId ?? '');
+            const pair = Object.entries(scenario.actStateByNeedle).find(([needle]) => target.includes(needle));
+            const fallback = message.action === 'open' ? 'opened' : scenario.defaultActState;
+            const actState = pair?.[1] ?? fallback;
+            respond(port, {
+              requestId: message.requestId,
+              ok: actState === 'revealed' || actState === 'opened',
+              op: 'act',
+              action: message.action,
+              state: actState
+            });
+          }
+        }
+      };
+      return port;
+    };
+    try {
+      Object.defineProperty(chrome.runtime, 'connectNative', {
+        configurable: true,
+        writable: true,
+        value: fakeConnectNative
+      });
+      state.installed = chrome.runtime.connectNative === fakeConnectNative;
+      if (!state.installed) state.errors.push('connectNative replacement did not stick');
+    } catch (error) {
+      state.errors.push(String(error));
+    }
   })();`;
 }
 
@@ -408,7 +601,11 @@ async function stopProcessTree(process) {
   await sleep(600);
 }
 
-stopResidualChromeForTesting();
+// The tab-close tests need loaded pages. Keep those fixtures independent of the network.
+const tabFixtureServer = createServer((_request, response) => {
+  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  response.end("<!doctype html><title>Tab operation fixture</title>");
+});
 
 const chrome = spawn(
   CHROME,
@@ -417,6 +614,11 @@ const chrome = spawn(
 );
 
 try {
+  await new Promise((resolve, reject) => {
+    tabFixtureServer.once("error", reject);
+    tabFixtureServer.listen(0, "127.0.0.1", resolve);
+  });
+  const tabFixtureOrigin = `http://127.0.0.1:${tabFixtureServer.address().port}`;
   let wsUrl = "";
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
@@ -448,6 +650,7 @@ try {
 
   const extensionId = new URL(swTarget.url).host;
   let control = await createControl(cdp, extensionId);
+  const manifestVersion = await evalIn(cdp, control.sessionId, "chrome.runtime.getManifest().version");
   await evalIn(
     cdp,
     control.sessionId,
@@ -553,7 +756,7 @@ try {
     `chrome.storage.local.get('index:newtab').then((got) => got['index:newtab'] ?? [])`
   );
   check(
-    "b. one visit is not listed",
+    "b. one web visit is not listed",
     firstVisit?.entry.visitCount === 1 && !firstIndex.some((entry) => entry.id === firstVisit.entry.id),
     `visit=${firstVisit?.entry.visitCount} listed=${firstIndex.some((entry) => entry.id === firstVisit?.entry.id)}`
   );
@@ -861,6 +1064,9 @@ try {
   );
 
   const hubTabId = await evalIn(cdp, hub.sessionId, "chrome.tabs.getCurrent().then((tab) => tab.id)", 1);
+  const collapseActionReady = await waitFor(() =>
+    evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-collapse"]')?.disabled === false`, 1)
+  );
   await evalIn(
     cdp,
     hub.sessionId,
@@ -887,13 +1093,13 @@ try {
     )
   );
   const expectedGroups = [
-    { title: "Web", color: "blue" },
-    { title: "HTML", color: "green" },
-    { title: "PDF", color: "red" }
+    { title: "Hub · Web", color: "blue" },
+    { title: "Hub · HTML", color: "green" },
+    { title: "Hub · PDF", color: "red" }
   ];
   check(
     "i. collapse groups tabs by kind and excludes hub",
-    collapsedGroups?.hubGroupId < 0 &&
+    Boolean(collapseActionReady) && collapsedGroups?.hubGroupId < 0 &&
       expectedGroups.every((expected, index) =>
         collapsedGroups.groups[index]?.title === expected.title &&
         collapsedGroups.groups[index]?.color === expected.color &&
@@ -902,6 +1108,9 @@ try {
     JSON.stringify(collapsedGroups)
   );
 
+  const expandActionReady = await waitFor(() =>
+    evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-expand"]')?.disabled === false`, 1)
+  );
   await evalIn(
     cdp,
     hub.sessionId,
@@ -925,7 +1134,7 @@ try {
   );
   check(
     "j. expand reopens kind groups",
-    expandedGroups?.length === 3 && expandedGroups.every((group) => group.collapsed === false),
+    Boolean(expandActionReady) && expandedGroups?.length === 3 && expandedGroups.every((group) => group.collapsed === false),
     JSON.stringify(expandedGroups)
   );
 
@@ -1542,23 +1751,39 @@ try {
   );
 
   await resetHubFixture(cdp, control.sessionId);
+  const previewHubId = "888888888888";
+  const missingPreviewHubId = "999999999999";
   const previewUrls = {
-    callout: "file:///C:/e2e/preview/callout.html",
+    callout: `file:///C:/e2e/preview/callout__${previewHubId}.html`,
+    long: `file:///C:/e2e/preview/long__${missingPreviewHubId}.html`,
     paragraph: "file:///C:/e2e/preview/paragraph.html",
     timeout: "file:///C:/e2e/preview/timeout.html",
     guardedWeb: "https://example.com/e2e/inconsistent-kind.html",
     web: "https://example.com/e2e/preview-web",
     pdf: "https://drive.google.com/e2e/preview-document.pdf"
   };
-  const calloutText = "The decisive conclusion belongs in the first readable callout.";
+  const calloutText = "A".repeat(400);
+  const longCalloutText = "B".repeat(700);
+  const previewHeadings = ["First correction", "Inspection results", "Next action", "Appendix", "History"];
+  const previewHubDescription = "Cached hub description for the readable preview.";
+  const previewHubTags = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"];
+  const previewHubRow = hubIndexFixtureRow({
+    id: previewHubId,
+    title: "Indexed preview fixture",
+    description: previewHubDescription,
+    tags: previewHubTags,
+    prefix: "callout"
+  });
   const paragraphText = "This paragraph is deliberately longer than eighty characters so the preview parser selects the first substantial paragraph immediately following the heading.";
   const previewHtml = {
-    [previewUrls.callout]: `<!doctype html><title>Callout fallback title</title><nav><div class="callout">Hidden navigation callout</div></nav><div class="callout">${calloutText}</div><h2>One</h2><h2>Two</h2><table><tr><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr></table><span class="chip ok">A</span><span class="chip ok">B</span><span class="chip warn">C</span><span class="chip ng">D</span><svg></svg>`,
+    [previewUrls.callout]: `<!doctype html><title>Callout fallback title</title><nav><div class="callout">Hidden navigation callout</div></nav><div class="callout">${calloutText}</div>${previewHeadings.map((heading) => `<h2>${heading}</h2>`).join("")}<table><tr><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr></table><span class="chip ok">A</span><span class="chip ok">B</span><span class="chip warn">C</span><span class="chip ng">D</span><svg></svg>`,
+    [previewUrls.long]: `<!doctype html><title>Long callout</title><div class="callout">${longCalloutText}</div><h2>Long document</h2>`,
     [previewUrls.paragraph]: `<!doctype html><title>Paragraph fallback title</title><h2>Summary</h2><p>${paragraphText}</p>`
   };
   const previewEntries = [
     fixtureEntry({ id: "preview-callout", url: previewUrls.callout, kind: "html", group: "preview-case", title: "A complete preview title that is intentionally longer than the dense row can display" }),
     fixtureEntry({ id: "preview-paragraph", url: previewUrls.paragraph, kind: "html", group: "preview-case", title: "Paragraph preview" }),
+    fixtureEntry({ id: "preview-long", url: previewUrls.long, kind: "html", group: "preview-case", title: "Long preview" }),
     fixtureEntry({ id: "preview-timeout", url: previewUrls.timeout, kind: "html", group: "preview-case", title: "Timeout preview" }),
     fixtureEntry({ id: "preview-guarded-web", url: previewUrls.guardedWeb, kind: "html", group: "preview-case", title: "Guarded inconsistent preview" }),
     fixtureEntry({ id: "preview-web", url: previewUrls.web, kind: "web", service: "other", title: "Web preview" }),
@@ -1569,7 +1794,19 @@ try {
   await evalIn(
     cdp,
     control.sessionId,
-    `chrome.storage.local.set({ ...${JSON.stringify(entryRecord(previewEntries))}, 'index:newtab': ${JSON.stringify(previewEntries)} })`
+    `chrome.storage.local.set({
+      ...${JSON.stringify(entryRecord(previewEntries))},
+      'index:newtab': ${JSON.stringify(previewEntries)},
+      'excerpt:legacy-one': { excerpt: 'old' },
+      'excerpt:legacy-two': { excerpt: 'old' },
+      [${JSON.stringify(HUB_INDEX_SETTINGS_KEY)}]: { sourceUrl: ${JSON.stringify(HUB_INDEX_SMALL_URL)} },
+      [${JSON.stringify(HUB_INDEX_CACHE_KEY)}]: ${JSON.stringify({
+        sourceUrl: HUB_INDEX_SMALL_URL,
+        rows: [previewHubRow],
+        fetchedAt: Date.now(),
+        version: 2
+      })}
+    })`
   );
   const previewInitScript = `(() => {
     const fixtures = ${JSON.stringify(previewHtml)};
@@ -1594,6 +1831,13 @@ try {
   })();`;
   hub = await openHub(cdp, control, extensionId, { initScript: previewInitScript });
   await sleep(250);
+  const legacyPreviewKeys = await evalIn(
+    cdp,
+    control.sessionId,
+    `chrome.storage.local.get(null).then((all) => Object.keys(all).filter((key) => key.startsWith('excerpt:')))` ,
+    1
+  );
+  check("x0. startup removes every legacy excerpt cache key", legacyPreviewKeys?.length === 0, JSON.stringify(legacyPreviewKeys));
   const initialPreviewFetches = await evalIn(cdp, hub.sessionId, "globalThis.__previewFetchState.calls.length", 1);
   check("x. initial render performs zero fetches", initialPreviewFetches === 0, `fetches=${initialPreviewFetches}`);
 
@@ -1629,21 +1873,70 @@ try {
         const shape = document.querySelector('[data-testid="preview-shape"]')?.textContent;
         const title = document.querySelector('[data-testid="preview-title"]')?.textContent;
         const activity = document.querySelector('[data-testid="preview-activity"]')?.textContent;
-        return excerpt ? { excerpt, shape, title, activity } : null;
+        const toc = document.querySelector('[data-testid="preview-toc"]')?.textContent;
+        const hubDescription = document.querySelector('[data-testid="preview-hubdesc"]')?.textContent;
+        const hubTags = [...document.querySelectorAll('[data-testid="preview-hub-tags"] > span')].map((tag) => tag.textContent);
+        const size = document.querySelector('[data-testid="preview-size"]')?.textContent;
+        const kind = document.querySelector('[data-testid="preview-kind"]')?.textContent;
+        const cardId = document.querySelector('[data-testid="preview-card"]')?.id;
+        const describedBy = document.querySelector('[data-entry-id="preview-callout"]')?.getAttribute('aria-describedby');
+        const fetchUrls = globalThis.__previewFetchState.calls.map((call) => call.url);
+        return excerpt && hubDescription ? { excerpt, shape, title, activity, toc, hubDescription, hubTags, size, kind, cardId, describedBy, fetchUrls } : null;
       })()`,
       1
     )
   );
+  const shortPreviewFade = await evalIn(
+    cdp,
+    hub.sessionId,
+    `(() => {
+      const card = document.querySelector('[data-testid="preview-card"]');
+      if (!card || card.dataset.previewEntryId !== 'preview-callout') return null;
+      return {
+        overflowing: card.classList.contains('is-overflowing'),
+        scrollHeight: card.scrollHeight,
+        clientHeight: card.clientHeight
+      };
+    })()`,
+    1
+  );
+  check(
+    "v020-m1. short callout preview has no overflow fade class",
+    Boolean(shortPreviewFade) &&
+      shortPreviewFade.overflowing === false &&
+      shortPreviewFade.scrollHeight <= shortPreviewFade.clientHeight,
+    JSON.stringify(shortPreviewFade)
+  );
   check(
     "z. first readable callout becomes the excerpt",
     calloutPreviewState?.excerpt === calloutText &&
+      calloutPreviewState.excerpt.length === 400 &&
+      !calloutPreviewState.excerpt.endsWith("…") &&
       calloutPreviewState.title === previewEntries[0].title &&
       calloutPreviewState.activity?.includes(S.preview.visits(7)) &&
       calloutPreviewState.activity?.includes(S.preview.pinned),
     JSON.stringify(calloutPreviewState)
   );
+  const expectedToc = `${S.preview.headingsLead} ${previewHeadings.slice(0, 3).join(" / ")}`;
+  check(
+    "z1. preview toc shows only the first three h2 headings",
+    calloutPreviewState?.toc === expectedToc &&
+      !calloutPreviewState.toc.includes(previewHeadings[3]) &&
+      !calloutPreviewState.toc.includes(previewHeadings[4]),
+    JSON.stringify(calloutPreviewState)
+  );
+  check(
+    "z2. cached hub description and five tags appear without a hub fetch",
+    calloutPreviewState?.hubDescription === previewHubDescription &&
+      JSON.stringify(calloutPreviewState.hubTags) === JSON.stringify([...previewHubTags.slice(0, 5), S.hubIndex.moreTags(2)]) &&
+      calloutPreviewState.size === formatPreviewSize(new TextEncoder().encode(previewHtml[previewUrls.callout]).byteLength) &&
+      calloutPreviewState.kind === ".html" &&
+      calloutPreviewState.cardId === calloutPreviewState.describedBy &&
+      !calloutPreviewState.fetchUrls.includes(HUB_INDEX_SMALL_URL),
+    JSON.stringify(calloutPreviewState)
+  );
   const expectedShape = [
-    S.preview.shapeHeadings(2),
+    S.preview.shapeHeadings(5),
     S.preview.shapeTables(1, 3),
     S.preview.shapeChips(2, 1, 1),
     S.preview.shapeFigures(1)
@@ -1653,10 +1946,11 @@ try {
   const cachedCallout = await evalIn(
     cdp,
     control.sessionId,
-    `chrome.storage.local.get('excerpt:preview-callout').then((got) => got['excerpt:preview-callout'])`,
+    `chrome.storage.local.get('excerpt2:preview-callout').then((got) => got['excerpt2:preview-callout'])`,
     1
   );
   await leaveHubRows(cdp, hub.sessionId);
+  await sleep(125);
   const hiddenAfterLeave = await evalIn(cdp, hub.sessionId, "!document.querySelector('[data-testid=\"preview-card\"]')", 1);
   await hoverEntry(cdp, hub.sessionId, "preview-callout");
   const cachedHoverState = await waitFor(() => evalIn(
@@ -1734,21 +2028,60 @@ try {
       hub.sessionId,
       `(() => {
         const card = document.querySelector('[data-testid="preview-card"]');
-        return { id: card?.dataset.previewEntryId, source: card?.querySelector('[data-testid="preview-source"]')?.textContent, excerpt: Boolean(card?.querySelector('[data-testid="preview-excerpt"]')), shape: Boolean(card?.querySelector('[data-testid="preview-shape"]')), fetches: globalThis.__previewFetchState.calls.length };
+        return {
+          id: card?.dataset.previewEntryId,
+          title: card?.querySelector('[data-testid="preview-title"]')?.textContent,
+          source: card?.querySelector('[data-testid="preview-source"]')?.textContent,
+          activity: card?.querySelector('[data-testid="preview-activity"]')?.textContent,
+          kind: card?.querySelector('[data-testid="preview-kind"]')?.textContent,
+          pdfNote: card?.querySelector('[data-testid="preview-pdf-note"]')?.textContent,
+          excerpt: Boolean(card?.querySelector('[data-testid="preview-excerpt"]')),
+          toc: Boolean(card?.querySelector('[data-testid="preview-toc"]')),
+          shape: Boolean(card?.querySelector('[data-testid="preview-shape"]')),
+          hubDescription: Boolean(card?.querySelector('[data-testid="preview-hubdesc"]')),
+          hubTags: Boolean(card?.querySelector('[data-testid="preview-hub-tags"]')),
+          size: Boolean(card?.querySelector('[data-testid="preview-size"]')),
+          fetches: globalThis.__previewFetchState.calls.length
+        };
       })()`,
       1
     ));
     await leaveHubRows(cdp, hub.sessionId);
+    await sleep(125);
   }
   check(
-    "ad. web and PDF cards contain no excerpt or structure blocks",
+    "ad. Web card remains the v0.16 metadata-only display",
     nonHtmlStates[0]?.id === "preview-web" &&
+      nonHtmlStates[0].title === "Web preview" &&
       nonHtmlStates[0].source?.includes("example.com") &&
+      nonHtmlStates[0].source?.includes(S.service.other) &&
+      nonHtmlStates[0].activity === `${S.preview.ago(0)} · ${S.preview.visits(2)}` &&
+      !nonHtmlStates[0].kind &&
+      !nonHtmlStates[0].pdfNote &&
+      !nonHtmlStates[0].excerpt &&
+      !nonHtmlStates[0].toc &&
+      !nonHtmlStates[0].shape &&
+      !nonHtmlStates[0].hubDescription &&
+      !nonHtmlStates[0].hubTags &&
+      !nonHtmlStates[0].size &&
+      nonHtmlStates[0].fetches === 2,
+    JSON.stringify(nonHtmlStates[0])
+  );
+  check(
+    "ad1. PDF card shows its note without HTML preview blocks or fetches",
       nonHtmlStates[1]?.id === "preview-pdf" &&
       nonHtmlStates[1].source?.includes(S.service.drive) &&
       nonHtmlStates[1].source?.includes("drive.google.com") &&
-      nonHtmlStates.every((state) => !state.excerpt && !state.shape && state.fetches === 2),
-    JSON.stringify(nonHtmlStates)
+      nonHtmlStates[1].kind === ".pdf" &&
+      nonHtmlStates[1].pdfNote === S.preview.pdfNote &&
+      !nonHtmlStates[1].excerpt &&
+      !nonHtmlStates[1].toc &&
+      !nonHtmlStates[1].shape &&
+      !nonHtmlStates[1].hubDescription &&
+      !nonHtmlStates[1].hubTags &&
+      !nonHtmlStates[1].size &&
+      nonHtmlStates[1].fetches === 2,
+    JSON.stringify(nonHtmlStates[1])
   );
 
   await hoverEntry(cdp, hub.sessionId, "preview-timeout");
@@ -1775,21 +2108,17 @@ try {
     ),
     3000
   );
-  const timeoutState = await evalIn(
-    cdp,
-    hub.sessionId,
-    `(() => {
-      const card = document.querySelector('[data-testid="preview-card"]');
-      return {
-        id: card?.dataset.previewEntryId,
-        excerpt: Boolean(card?.querySelector('[data-testid="preview-excerpt"]')),
-        shape: Boolean(card?.querySelector('[data-testid="preview-shape"]')),
-        elapsed: performance.now() - ${Number(timeoutStartedState?.startedAt ?? 0)},
-        abortElapsed: ${Number(observedAbortElapsed ?? 0)}
-      };
-    })()`,
-    1
-  );
+  const timeoutStateExpression = `(() => {
+    const card = document.querySelector('[data-testid="preview-card"]');
+    return {
+      id: card?.dataset.previewEntryId,
+      excerpt: Boolean(card?.querySelector('[data-testid="preview-excerpt"]')),
+      shape: Boolean(card?.querySelector('[data-testid="preview-shape"]')),
+      elapsed: performance.now() - ${Number(timeoutStartedState?.startedAt ?? 0)},
+      abortElapsed: ${Number(observedAbortElapsed ?? 0)}
+    };
+  })()`;
+  const timeoutState = await evalIn(cdp, hub.sessionId, timeoutStateExpression, 1);
   check(
     "ae. 1500ms timeout leaves a responsive metadata-only card",
     timeoutStartedState?.card &&
@@ -1803,6 +2132,125 @@ try {
     `started=${JSON.stringify(timeoutStartedState)} final=${JSON.stringify(timeoutState)}`
   );
 
+  await leaveHubRows(cdp, hub.sessionId);
+  await cdp.send(
+    "Emulation.setDeviceMetricsOverride",
+    { width: 1000, height: 500, deviceScaleFactor: 1, mobile: false },
+    hub.sessionId
+  );
+  await evalIn(
+    cdp,
+    hub.sessionId,
+    `(() => {
+      const row = document.querySelector('[data-entry-id="preview-long"]');
+      row.style.position = 'fixed';
+      row.style.left = '20px';
+      row.style.bottom = '2px';
+      row.style.width = '280px';
+      row.style.zIndex = '10';
+      return row.getBoundingClientRect().bottom;
+    })()`,
+    1
+  );
+  await hoverEntry(cdp, hub.sessionId, "preview-long");
+  await sleep(225);
+  const longPreviewState = await waitFor(() =>
+    evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const card = document.querySelector('[data-testid="preview-card"]');
+        const excerpt = card?.querySelector('[data-testid="preview-excerpt"]')?.textContent;
+        if (!card || !excerpt) return null;
+        const rect = card.getBoundingClientRect();
+        const rowRect = document.querySelector('[data-entry-id="preview-long"]')?.getBoundingClientRect();
+        return {
+          excerpt,
+          width: card.offsetWidth,
+          left: rect.left,
+          top: rect.top,
+          bottom: rect.bottom,
+          rowRight: rowRect?.right,
+          rowTop: rowRect?.top,
+          rowBottom: rowRect?.bottom,
+          innerHeight,
+          scrollWidth: card.scrollWidth,
+          clientWidth: card.clientWidth,
+          scrollHeight: card.scrollHeight,
+          clientHeight: card.clientHeight,
+          hubDescription: Boolean(card.querySelector('[data-testid="preview-hubdesc"]')),
+          hubTags: Boolean(card.querySelector('[data-testid="preview-hub-tags"]'))
+        };
+      })()`,
+      1
+    )
+  );
+  check(
+    "ae1. 700-character callout is truncated to 600 characters plus ellipsis",
+    longPreviewState?.excerpt === `${longCalloutText.slice(0, 600)}…`,
+    JSON.stringify(longPreviewState)
+  );
+  check(
+    "ae2. unmatched hub id renders no hub description or tag elements",
+    !longPreviewState?.hubDescription && !longPreviewState?.hubTags,
+    JSON.stringify(longPreviewState)
+  );
+  check(
+    "ae3. 460px preview stays inside the viewport beside a bottom-edge row",
+    longPreviewState?.width === 460 &&
+      longPreviewState.top >= 0 &&
+      longPreviewState.bottom <= longPreviewState.innerHeight &&
+      longPreviewState.scrollWidth === longPreviewState.clientWidth &&
+      longPreviewState.scrollHeight >= longPreviewState.clientHeight,
+    JSON.stringify(longPreviewState)
+  );
+  const previewClipState = await evalIn(
+    cdp,
+    hub.sessionId,
+    `(() => {
+      const card = document.querySelector('[data-testid="preview-card"]');
+      if (!card) return null;
+      const style = getComputedStyle(card);
+      return {
+        present: true,
+        overflowY: style.overflowY,
+        overflow: style.overflow,
+        pointerEvents: style.pointerEvents
+      };
+    })()`,
+    1
+  );
+  check(
+    "ae4. preview card clips overflow and does not capture pointer events",
+    previewClipState?.present &&
+      previewClipState.overflowY === "hidden" &&
+      previewClipState.pointerEvents === "none",
+    JSON.stringify(previewClipState)
+  );
+  const longPreviewFade = await evalIn(
+    cdp,
+    hub.sessionId,
+    `(() => {
+      const card = document.querySelector('[data-testid="preview-card"]');
+      if (!card || card.dataset.previewEntryId !== 'preview-long') return null;
+      return {
+        overflowing: card.classList.contains('is-overflowing'),
+        scrollHeight: card.scrollHeight,
+        clientHeight: card.clientHeight
+      };
+    })()`,
+    1
+  );
+  check(
+    "v020-m1b. 700-character preview uses the overflow fade class",
+    Boolean(longPreviewFade) &&
+      longPreviewFade.overflowing === true &&
+      longPreviewFade.scrollHeight > longPreviewFade.clientHeight,
+    JSON.stringify(longPreviewFade)
+  );
+  await leaveHubRows(cdp, hub.sessionId);
+  await cdp.send("Emulation.clearDeviceMetricsOverride", {}, hub.sessionId);
+
   await resetHubFixture(cdp, control.sessionId);
   const hubSmallRoot = dirname(dirname(HUB_INDEX_SMALL_PATH));
   const duplicateRow = hubIndexSmallRows.find((row) => row.i === HUB_INDEX_FIXTURE_IDS.duplicate);
@@ -1810,7 +2258,8 @@ try {
   const hubLedgerEntries = [
     fixtureEntry({ id: "hub-ledger-duplicate", url: duplicateUrl, kind: "html", group: "DuplicateCase", title: "dedupneedle ledger copy" }),
     fixtureEntry({ id: "hub-ledger-category", url: "file:///C:/e2e/hub-index/casefilter-ledger.html", kind: "html", group: "UnifiedCase", title: "casefilter ledger document" }),
-    fixtureEntry({ id: "hub-ledger-normal", url: "file:///C:/e2e/hub-index/ledger-normal.html", kind: "html", group: "LedgerCase", title: "ledgerneedle normal document" })
+    fixtureEntry({ id: "hub-ledger-normal", url: "file:///C:/e2e/hub-index/ledger-normal.html", kind: "html", group: "LedgerCase", title: "ledgerneedle normal document" }),
+    fixtureEntry({ id: "hub-ledger-tree-preview", url: FILE_HTML, kind: "html", group: "LedgerCase", title: "サンプル 第2回 プレビュー確認" })
   ];
   await evalIn(
     cdp,
@@ -1822,25 +2271,39 @@ try {
     })`
   );
   const hubIndexSpy = hubIndexSpyScript([HUB_INDEX_SMALL_URL, HUB_INDEX_MISSING_URL, HUB_INDEX_PERF_URL]);
-  hub = await openHub(cdp, control, extensionId, { initScript: hubIndexSpy });
-  await sleep(250);
-  const afState = await evalIn(
+  const openTreeFixture = () => openHub(cdp, control, extensionId, {
+    initScript: hubIndexSpy + "\n" + hubTagMockScript(hubIndexSmallRows)
+  });
+  hub = await openTreeFixture();
+  const hubBrowseCount = hubIndexSmallRows.filter((row) =>
+    row.r !== "disposable" && row.k !== "converted" && row.gl !== false && row.i !== HUB_INDEX_FIXTURE_IDS.duplicate
+  ).length;
+  const afState = await waitFor(() => evalIn(
     cdp,
     hub.sessionId,
-    `({ fetches: globalThis.__hubIndexFetches.filter((item) => item.url === ${JSON.stringify(HUB_INDEX_SMALL_URL)}).length, band: Boolean(document.querySelector('[data-testid="band-hub-index"]')) })`,
+    `(() => {
+      const total = Number(document.querySelector('[data-testid="band-count-hub-index"]')?.textContent);
+      if (total !== ${hubBrowseCount}) return null;
+      return {
+        total,
+        fetches: globalThis.__hubIndexFetches.length,
+        rows: document.querySelectorAll('[data-testid="band-rows-hub-index"] [data-hub-index-id]').length,
+        category: Boolean(document.querySelector('[data-category="CapCase"].category-chip'))
+      };
+    })()`,
     1
-  );
-  check("af. initial render does not read the hub index", afState.fetches === 0 && !afState.band, JSON.stringify(afState));
+  ));
+  check("af. the default all view reads the hub index and shows category filters", afState?.fetches === 1 && afState.rows === 100 && afState.category, JSON.stringify(afState));
 
   await setSearchQuery(cdp, hub.sessionId, "descneedle");
-  const agShown = await waitFor(() =>
-    evalIn(cdp, hub.sessionId, "Boolean(document.querySelector('[data-testid=\"band-hub-index\"]'))", 1)
+  const agSearch = await waitFor(() =>
+    evalIn(cdp, hub.sessionId, "document.querySelector('[data-testid=\"band-count-hub-index\"]')?.textContent === '1'", 1)
   );
   await setSearchQuery(cdp, hub.sessionId, "");
-  const agHidden = await waitFor(() =>
-    evalIn(cdp, hub.sessionId, "!document.querySelector('[data-testid=\"band-hub-index\"]')", 1)
+  const agBrowse = await waitFor(() =>
+    evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="band-count-hub-index"]')?.textContent === '${hubBrowseCount}'`, 1)
   );
-  check("ag. query shows the hub band and clearing removes it from the DOM", Boolean(agShown) && Boolean(agHidden), `shown=${Boolean(agShown)} hidden=${Boolean(agHidden)}`);
+  check("ag. clearing the search returns to the browse list", Boolean(agSearch && agBrowse));
 
   await setSearchQuery(cdp, hub.sessionId, "descneedle");
   const ahState = await waitFor(() =>
@@ -1895,13 +2358,64 @@ try {
         const band = document.querySelector('[data-testid="band-hub-index"]');
         const rows = band?.querySelectorAll('[data-hub-index-id]');
         const count = document.querySelector('[data-testid="band-count-hub-index"]')?.textContent;
-        const more = document.querySelector('[data-testid="hub-index-more"]')?.textContent;
-        return rows?.length === 40 ? { rows: rows.length, count, more } : null;
+        const more = document.querySelector('[data-testid="hub-index-show-more"]')?.textContent;
+        return rows?.length === 100 && count === "143" ? { rows: rows.length, count, more } : null;
       })()`,
       1
     )
   );
-  check("ak. hub results stop at 40 and report the remainder", akState?.rows === 40 && akState.count === "43" && akState.more === S.hubIndex.more(3), JSON.stringify(akState));
+  await evalIn(cdp, hub.sessionId, "document.querySelector('[data-testid=\"hub-index-show-more\"]').click()", 1);
+  const akFull = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    document.querySelectorAll('[data-testid="band-rows-hub-index"] [data-hub-index-id]').length === 143
+    && !document.querySelector('[data-testid="hub-index-show-more"]')
+  )`, 1));
+  await setSearchQuery(cdp, hub.sessionId, "result capneedle");
+  const akReset = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    document.querySelectorAll('[data-testid="band-rows-hub-index"] [data-hub-index-id]').length === 100
+    && document.querySelector('[data-testid="hub-index-show-more"]')?.textContent === ${JSON.stringify(S.hubIndex.showMore(43))}
+  )`, 1));
+  check("ak. search reveals successive pages and resets to 100 matches for a new query",
+    akState?.more === S.hubIndex.showMore(43) && Boolean(akFull && akReset), JSON.stringify(akState));
+
+  await setSearchQuery(cdp, hub.sessionId, "ＭＥＭＯ　revision a１");
+  const versionIds = [HUB_INDEX_FIXTURE_IDS.groupLatest, HUB_INDEX_FIXTURE_IDS.groupMiddle, HUB_INDEX_FIXTURE_IDS.groupFirst];
+  const versionToggle = `[data-testid="hub-index-versions-toggle-${versionIds[0]}"]`;
+  const versionState = await waitFor(() => evalIn(cdp, hub.sessionId, `(() => {
+    const toggle = document.querySelector(${JSON.stringify(versionToggle)});
+    if (!toggle) return null;
+    return {
+      label: toggle.textContent,
+      ids: Array.from(document.querySelectorAll('[data-testid="band-rows-hub-index"] [data-hub-index-id]'), (row) => row.dataset.hubIndexId)
+    };
+  })()`, 1));
+  await evalIn(cdp, hub.sessionId, `document.querySelector(${JSON.stringify(versionToggle)}).click()`, 1);
+  const versionExpanded = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    JSON.stringify(Array.from(document.querySelectorAll('[data-testid="band-rows-hub-index"] [data-hub-index-id]'), (row) => row.dataset.hubIndexId))
+      === ${JSON.stringify(JSON.stringify(versionIds))}
+  )`, 1));
+  check("ak2. old-only normalized search lists the latest row and expands versions newest first",
+    versionState?.label === S.hubIndex.otherVersions(2) && versionState.ids.join() === versionIds[0] && Boolean(versionExpanded),
+    JSON.stringify(versionState));
+
+  hub = await verifyHubTreeFlow({
+    cdp, hub, evalIn, waitFor, check, setSearchQuery, hoverEntry, leaveHubRows, extensionId, profile: PROFILE,
+    reopen: async () => {
+      await closeHubTargets(cdp);
+      return openTreeFixture();
+    }
+  });
+
+  await setSearchQuery(cdp, hub.sessionId, "hiddenneedle");
+  const excluded = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    document.querySelector('[data-testid="band-count-hub-index"]')?.textContent === '0'
+    && document.querySelector('[data-testid="hub-index-include-excluded"]')?.checked === false
+  )`, 1));
+  await evalIn(cdp, hub.sessionId, "document.querySelector('[data-testid=\"hub-index-include-excluded\"]').click()", 1);
+  const included = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    document.querySelector('[data-testid="band-count-hub-index"]')?.textContent === '2'
+    && JSON.parse(localStorage.getItem('tabhub:layout')).includeExcludedHubIndex === true
+  )`, 1));
+  check("ak4. the inclusion switch recovers disposable and converted search results", Boolean(excluded && included));
 
   await setSearchQuery(cdp, hub.sessionId, "casefilter");
   const amBefore = await waitFor(() =>
@@ -1945,12 +2459,13 @@ try {
       `(() => {
         const rows = document.querySelectorAll('[data-testid="band-hub-index"] [data-hub-index-id]').length;
         const selected = document.querySelector('.category-chip[data-category="UnifiedCase"]')?.getAttribute('aria-pressed');
-        return rows === 2 ? { rows, selected, fetches: globalThis.__hubIndexFetches.length } : null;
+        const includeExcluded = document.querySelector('[data-testid="hub-index-include-excluded"]')?.checked;
+        return rows === 2 ? { rows, selected, includeExcluded, fetches: globalThis.__hubIndexFetches.length } : null;
       })()`,
       1
     )
   );
-  check("an. a second search uses the six-hour storage cache without refetching", anState?.rows === 2 && anState.selected === "true" && anState.fetches === 0, JSON.stringify(anState));
+  check("an. cache, category, and inclusion settings survive reopening", anState?.rows === 2 && anState.selected === "true" && anState.includeExcluded && anState.fetches === 0, JSON.stringify(anState));
 
   await evalIn(
     cdp,
@@ -2375,25 +2890,31 @@ try {
           state[band] = {
             count: buttons.length,
             labels: buttons.map((button) => button.textContent.trim()),
+            svgs: buttons.map((button) => button.querySelectorAll('svg').length),
             titles: buttons.map((button) => button.title),
             widths: buttons.map((button) => getComputedStyle(button).width),
             heights: buttons.map((button) => getComputedStyle(button).height),
             gap: actions ? getComputedStyle(actions).gap : null
           };
         }
-        return Object.values(state).every((item) => item.count === 3) ? state : null;
+        return state.open?.count === 3 && state.recent?.count === 4 && state.later?.count === 4 ? state : null;
       })()`,
       1
     )
   );
   check(
-    "ay. every band renders clock, pin, and remove row actions",
+    "ay. every band keeps clock, pin, and remove while local files add reveal",
     ayState &&
-      Object.values(ayState).every((item) =>
-        JSON.stringify(item.labels) === JSON.stringify(["🕐", "📌", "×"]) &&
-        item.titles[1] === S.action.pin && item.titles[2] === S.action.remove &&
-        item.widths.every((width) => width === "20px") && item.heights.every((height) => height === "20px") && item.gap === "0px"
-      ) &&
+      JSON.stringify(ayState.open.labels) === JSON.stringify(["", "", ""]) &&
+      JSON.stringify(ayState.recent.labels) === JSON.stringify(["", "", "", ""]) &&
+      JSON.stringify(ayState.later.labels) === JSON.stringify(["", "", "", ""]) &&
+      ayState.open.svgs.every((count) => count === 1) &&
+      ayState.recent.svgs.every((count) => count === 1) &&
+      ayState.later.svgs.every((count) => count === 1) &&
+      ayState.open.titles[1] === S.action.pin && ayState.open.titles[2] === S.action.remove &&
+      ayState.recent.titles[1] === S.action.pin && ayState.recent.titles[2] === S.action.reveal && ayState.recent.titles[3] === S.action.remove &&
+      ayState.later.titles[1] === S.action.pin && ayState.later.titles[2] === S.action.reveal && ayState.later.titles[3] === S.action.remove &&
+      Object.values(ayState).every((item) => item.widths.every((width) => width === "20px") && item.heights.every((height) => height === "20px") && item.gap === "0px") &&
       ayState.open.titles[0] === S.action.later && ayState.recent.titles[0] === S.action.later && ayState.later.titles[0] === S.action.laterUndo,
     JSON.stringify(ayState)
   );
@@ -2429,6 +2950,7 @@ try {
   check("ba. later clock restores even a one-visit old row to recent", Boolean(baState), JSON.stringify(baState));
 
   await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="pin-${actionLater.id}"]').click()`, 1);
+  await leaveHubRows(cdp, hub.sessionId);
   const bbPinned = await waitFor(async () => {
     const stored = await evalIn(
       cdp,
@@ -2553,6 +3075,1851 @@ try {
     JSON.stringify(groupClosed)
   );
 
+  async function runV018LocalSearchTests() {
+    await resetHubFixture(cdp, control.sessionId);
+    const localOpenTabId = await openTab(cdp, control.sessionId, FILE_HTML);
+    const localOpen = await waitForEntry(cdp, control.sessionId, FILE_HTML);
+    const webTabUrl = `https://example.com/v018-web-${Date.now()}`;
+    await openTab(cdp, control.sessionId, webTabUrl);
+    const webOpen = await waitForEntry(cdp, control.sessionId, webTabUrl);
+    if (!localOpen || !webOpen) throw new Error("v0.18 open-row fixtures were not catalogued");
+
+    const revealAt = Date.now();
+    const revealRecent = fixtureEntry({
+      id: "v018-reveal-success",
+      url: "file:///C:/e2e/%E8%B3%87%E6%96%99/My%20Report%23success.html",
+      kind: "html",
+      title: "Reveal success",
+      at: revealAt
+    });
+    const revealLater = fixtureEntry({
+      id: "v018-reveal-denied",
+      url: "file:///C:/e2e/actions/denied.pdf",
+      kind: "pdf",
+      title: "Reveal denied",
+      at: revealAt - 30 * 24 * 60 * 60 * 1000
+    });
+    revealLater.later = true;
+    revealLater.laterAt = revealAt;
+    const revealPinned = fixtureEntry({
+      id: "v018-reveal-missing",
+      url: "file:///C:/e2e/actions/missing.html",
+      kind: "html",
+      title: "Reveal missing",
+      at: revealAt - 1000
+    });
+    revealPinned.pinned = true;
+    const revealEntries = [revealRecent, revealLater, revealPinned];
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({ ...${JSON.stringify(entryRecord(revealEntries))}, 'index:newtab': ${JSON.stringify(revealEntries)} })`
+    );
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({
+        actStateByNeedle: { denied: "denied", missing: "not-found" }
+      })
+    });
+    const revealIconState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const ids = ${JSON.stringify({
+            open: localOpen.entry.id,
+            web: webOpen.entry.id,
+            recent: revealRecent.id,
+            later: revealLater.id,
+            pinned: revealPinned.id
+          })};
+          const locate = (selector) => document.querySelector(selector);
+          const open = locate('[data-testid="row-open-' + ids.open + '"] [data-testid="reveal-' + ids.open + '"]');
+          const recent = locate('[data-testid="row-recent-' + ids.recent + '"] [data-testid="reveal-' + ids.recent + '"]');
+          const later = locate('[data-testid="row-later-' + ids.later + '"] [data-testid="reveal-' + ids.later + '"]');
+          const pinned = locate('[data-testid="pinned-strip"] [data-testid="pinned-reveal-' + ids.pinned + '"]');
+          const web = locate('[data-testid="row-open-' + ids.web + '"] [data-testid="reveal-' + ids.web + '"]');
+          const duplicateReveal = document.querySelectorAll('[data-testid="reveal-' + ids.pinned + '"]').length;
+          if (!open || !recent || !later || !pinned) return null;
+          return {
+            open: Boolean(open.querySelector('svg')),
+            recent: Boolean(recent.querySelector('svg')),
+            later: Boolean(later.querySelector('svg')),
+            pinned: Boolean(pinned.querySelector('svg')),
+            pinnedTestId: pinned.getAttribute('data-testid'),
+            duplicateReveal,
+            web: Boolean(web),
+            nativeInstalled: globalThis.__localNative?.installed,
+            nativeErrors: globalThis.__localNative?.errors
+          };
+        })()`,
+        1
+      )
+    );
+    check(
+      "v018-a. local html/pdf rows in all three bands and pinned strip show SVG reveal while web does not",
+      revealIconState?.open && revealIconState.recent && revealIconState.later && revealIconState.pinned && !revealIconState.web && revealIconState.nativeInstalled && revealIconState.nativeErrors.length === 0
+        && revealIconState.pinnedTestId === `pinned-reveal-${revealPinned.id}`
+        && revealIconState.duplicateReveal <= 1,
+      JSON.stringify(revealIconState)
+    );
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="row-recent-${revealRecent.id}"] [data-testid="reveal-${revealRecent.id}"]').click()`, 1);
+    const revealedState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const act = globalThis.__localNative.sent.find((message) => message.op === 'act' && message.path?.includes('#success.html'));
+          const toast = document.querySelector('.toast')?.textContent;
+          return act && toast?.includes(${JSON.stringify(S.toast.revealed(revealRecent.title))}) ? { act, toast, hosts: globalThis.__localNative.hostNames } : null;
+        })()`,
+        1
+      )
+    );
+    check(
+      "v018-b. reveal sends a decoded backslash path and reports success",
+      revealedState?.act?.version === 1
+        && revealedState.act.action === "reveal"
+        && revealedState.act.path === "C:\\e2e\\資料\\My Report#success.html"
+        && revealedState.hosts.includes("com.miyafcos.tabhub_localsearch"),
+      JSON.stringify(revealedState)
+    );
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="row-later-${revealLater.id}"] [data-testid="reveal-${revealLater.id}"]').click()`, 1);
+    const deniedToast = await waitFor(() => evalIn(cdp, hub.sessionId, `document.querySelector('.toast')?.textContent.includes(${JSON.stringify(S.toast.revealDenied)})`, 1));
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="pinned-strip"] [data-testid="pinned-reveal-${revealPinned.id}"]').click()`, 1);
+    const missingToast = await waitFor(() => evalIn(cdp, hub.sessionId, `document.querySelector('.toast')?.textContent.includes(${JSON.stringify(S.toast.revealMissing)})`, 1));
+    check("v018-c. denied and not-found reveal responses use their exact toasts", Boolean(deniedToast) && Boolean(missingToast), `denied=${Boolean(deniedToast)} missing=${Boolean(missingToast)}`);
+
+    await evalIn(cdp, control.sessionId, `chrome.tabs.remove(${localOpenTabId}).catch(() => undefined)`);
+    await resetHubFixture(cdp, control.sessionId);
+    const offlineEntry = fixtureEntry({
+      id: "v018-offline-file",
+      url: "file:///C:/e2e/offline/file.html",
+      kind: "html",
+      title: "Offline file"
+    });
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({ ...${JSON.stringify(entryRecord([offlineEntry]))}, 'index:newtab': ${JSON.stringify([offlineEntry])} })`
+    );
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({ disconnect: true })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "offline");
+    const offlineState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const offline = document.querySelector('[data-testid="local-search-offline"]');
+          const version = document.querySelector('[data-testid="footer-version"]');
+          if (!offline || !version) return null;
+          return {
+            offline: offline.textContent,
+            version: version.textContent,
+            band: Boolean(document.querySelector('[data-testid="band-local-search"]')),
+            errors: globalThis.__localNative.errors
+          };
+        })()`,
+        1
+      )
+    );
+    const offlineRevealReady = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `Boolean(document.querySelector('[data-testid="reveal-${offlineEntry.id}"]'))`, 1)
+    );
+    if (offlineRevealReady) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="reveal-${offlineEntry.id}"]').click()`, 1);
+    }
+    const offlineToast = await waitFor(() => evalIn(cdp, hub.sessionId, `document.querySelector('.toast')?.textContent.includes(${JSON.stringify(S.toast.revealUnavailable)})`, 1));
+    check(
+      "v018-d. unavailable hides the band, shows offline beside the manifest version, and keeps reveal explanatory",
+      offlineState?.offline === S.localSearch.offline
+        && offlineState.version === `v${manifestVersion}`
+        && !offlineState.band
+        && offlineState.errors.length === 0
+        && Boolean(offlineRevealReady)
+        && Boolean(offlineToast),
+      `${JSON.stringify(offlineState)} toast=${Boolean(offlineToast)}`
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const localResult = (resultId, name, kind = "file", displayParent = "C:\\Local Search") => ({
+      resultId,
+      name,
+      displayParent,
+      kind,
+      size: kind === "directory" ? null : 12 * 1024,
+      modified: "2026-09-02T00:55:00Z",
+      allowedActions: ["reveal"]
+    });
+    const firstPage = Array.from({ length: 20 }, (_, index) => {
+      if (index === 0) return localResult("html-open", "open#me.html");
+      if (index === 1) return localResult("directory-open", "Folder", "directory");
+      return localResult(`page-${index}`, `document-${index}.txt`);
+    });
+    const secondPage = [localResult("page-20", "document-20.pdf"), localResult("page-21", "document-21.txt")];
+    const searchScenario = {
+      queries: {
+        slowquery: { pages: [[localResult("slow-old", "old.txt")]], total: 1, delayMs: 1200 },
+        pagequery: { pages: [firstPage, secondPage], total: 22 },
+        zeroquery: { pages: [[]], total: 0 }
+      }
+    };
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript(searchScenario)
+    });
+    const slowStartedAt = await evalIn(cdp, hub.sessionId, "performance.now()", 1);
+    await setSearchQuery(cdp, hub.sessionId, "slowquery");
+    const slowSent = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `globalThis.__localNative.sent.filter((message) => message.query === 'slowquery' && (message.op === 'search' || message.op === 'count')).length === 2`, 1)
+    );
+    const pageStartedAt = await evalIn(cdp, hub.sessionId, "performance.now()", 1);
+    await setSearchQuery(cdp, hub.sessionId, "pagequery");
+    const firstPageState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const rows = document.querySelectorAll('[data-testid="band-rows-local-search"] [data-local-result-id]').length;
+          const total = document.querySelector('[data-testid="band-count-local-search"]')?.textContent;
+          const more = document.querySelector('[data-testid="local-more"]')?.textContent;
+          const sent = globalThis.__localNative.sent;
+          const pageMessages = sent.filter((message) => message.query === 'pagequery' && (message.op === 'search' || message.op === 'count'));
+          const slowMessages = sent.filter((message) => message.query === 'slowquery' && (message.op === 'search' || message.op === 'count'));
+          const cancels = sent.filter((message) => message.op === 'cancel');
+          if (rows !== 20 || total !== '22' || pageMessages.length !== 2 || slowMessages.length !== 2 || cancels.length < 2) return null;
+          return { rows, total, more, pageMessages, slowMessages, cancels };
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    const slowRequestIds = new Set(firstPageState?.slowMessages.map((message) => message.requestId));
+    const cancelledSlowIds = new Set(firstPageState?.cancels.map((message) => message.targetRequestId));
+    check(
+      "v018-e. debounce sends one search and count and a new term cancels both prior requests",
+      Boolean(slowSent)
+        && firstPageState?.pageMessages.filter((message) => message.op === "search").length === 1
+        && firstPageState.pageMessages.filter((message) => message.op === "count").length === 1
+        && firstPageState.pageMessages.every((message) => message.at - pageStartedAt >= 225)
+        && firstPageState.slowMessages.every((message) => message.at - slowStartedAt >= 225)
+        && [...slowRequestIds].every((requestId) => cancelledSlowIds.has(requestId)),
+      JSON.stringify(firstPageState)
+    );
+    check(
+      "v018-f. local band shows the exact count, first page, and remaining count",
+      firstPageState?.rows === 20 && firstPageState.total === "22" && firstPageState.more === S.localSearch.more(2),
+      JSON.stringify(firstPageState)
+    );
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-more"]').click()`, 1);
+    const appendedState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const rows = document.querySelectorAll('[data-testid="band-rows-local-search"] [data-local-result-id]').length;
+          return rows === 22 ? { rows, more: Boolean(document.querySelector('[data-testid="local-more"]')) } : null;
+        })()`,
+        1
+      )
+    );
+    check("v018-f2. more appends the second page", appendedState?.rows === 22 && !appendedState.more, JSON.stringify(appendedState));
+
+    const tabsBeforeHtmlOpen = await evalIn(cdp, control.sessionId, "chrome.tabs.query({}).then((tabs) => tabs.map((tab) => tab.id))");
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-row-html-open"]').click()`, 1);
+    const openedHtml = await waitFor(() =>
+      evalIn(
+        cdp,
+        control.sessionId,
+        `chrome.tabs.query({}).then((tabs) => tabs.find((tab) => !${JSON.stringify(tabsBeforeHtmlOpen)}.includes(tab.id) && tab.url?.includes('/Local%20Search/open%23me.html'))?.url ?? null)`,
+        1
+      )
+    );
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-row-directory-open"]').click()`, 1);
+    const directoryReveal = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `globalThis.__localNative.sent.find((message) => message.op === 'act' && message.resultId === 'directory-open') ?? null`, 1)
+    );
+    check("v018-h. HTML opens a file URL while a directory row reveals by resultId", Boolean(openedHtml) && directoryReveal?.action === "reveal", `html=${openedHtml} directory=${JSON.stringify(directoryReveal)}`);
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="band-toggle-local-search"]').click()`, 1);
+    const collapsedLocal = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const saved = JSON.parse(localStorage.getItem('tabhub:layout'));
+          const band = document.querySelector('[data-testid="band-local-search"]');
+          return saved.collapsedBands?.includes('localSearch') && band?.dataset.collapsed === 'true' ? saved.collapsedBands : null;
+        })()`,
+        1
+      )
+    );
+    check("v018-i. local band collapse persists in layout.collapsedBands", collapsedLocal?.includes("localSearch"), JSON.stringify(collapsedLocal));
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="band-toggle-local-search"]').click()`, 1);
+    await setSearchQuery(cdp, hub.sessionId, "zeroquery");
+    const noneState = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="band-rows-local-search"]')?.textContent.includes(${JSON.stringify(S.localSearch.none)})`, 1)
+    );
+    check("v018-g. zero results render the none line", Boolean(noneState), String(noneState));
+
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({ engineState: "config-missing" })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "configquery");
+    const configState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const rows = document.querySelector('[data-testid="band-rows-local-search"]');
+          return rows?.textContent.includes(${JSON.stringify(S.localSearch.needsConfig)})
+            ? { text: rows.textContent, sent: globalThis.__localNative.sent }
+            : null;
+        })()`,
+        1
+      )
+    );
+    check(
+      "v018-g2. config-missing renders the setup line without sending search/count",
+      configState?.text.includes(S.localSearch.needsConfig)
+        && !configState.sent.some((message) => message.op === "search" || message.op === "count"),
+      JSON.stringify(configState)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({
+        helloDelayMs: 400,
+        queries: {
+          firstterm: { pages: [[localResult("first-hit", "first.txt")]], total: 1 },
+          secondterm: { pages: [[localResult("second-hit", "second.txt")]], total: 1 }
+        }
+      })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "firstterm");
+    await new Promise((resolve) => setTimeout(resolve, 280));
+    await setSearchQuery(cdp, hub.sessionId, "secondterm");
+    const overlapState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const sent = globalThis.__localNative.sent;
+          const searches = sent.filter((message) => message.op === 'search');
+          const counts = sent.filter((message) => message.op === 'count');
+          const row = document.querySelector('[data-testid="local-row-second-hit"]');
+          if (!row || searches.length < 1) return null;
+          return {
+            connections: globalThis.__localNative.connections,
+            searchQueries: searches.map((message) => message.query),
+            countQueries: counts.map((message) => message.query)
+          };
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v018-j. a second term during hello sends only the latest search/count (MED-1)",
+      overlapState?.connections === 1
+        && overlapState.searchQueries.filter((query) => query === "firstterm").length === 0
+        && overlapState.searchQueries.filter((query) => query === "secondterm").length === 1
+        && overlapState.countQueries.filter((query) => query === "firstterm").length === 0
+        && overlapState.countQueries.filter((query) => query === "secondterm").length === 1,
+      JSON.stringify(overlapState)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({ engineState: "everything-not-running" })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "engineaa");
+    const engineError = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="band-rows-local-search"]')?.textContent.includes(${JSON.stringify(S.localSearch.error("everything-not-running"))})`,
+        1
+      )
+    );
+    await setSearchQuery(cdp, hub.sessionId, "enginebb");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await setSearchQuery(cdp, hub.sessionId, "enginecc");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const engineState = await evalIn(
+      cdp,
+      hub.sessionId,
+      `({
+        connections: globalThis.__localNative.connections,
+        hellos: globalThis.__localNative.sent.filter((message) => message.op === 'hello').length,
+        searches: globalThis.__localNative.sent.filter((message) => message.op === 'search').length,
+        text: document.querySelector('[data-testid="band-rows-local-search"]')?.textContent ?? ''
+      })`,
+      1
+    );
+    check(
+      "v018-k. an unusable engine keeps one connection and prints the raw state (HGH-3 / CRT-1)",
+      Boolean(engineError)
+        && engineState?.connections === 1
+        && engineState.hellos === 1
+        && engineState.searches === 0
+        && engineState.text.includes(S.localSearch.error("everything-not-running")),
+      JSON.stringify(engineState)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({
+        actStateByNeedle: { "stale-id": "unknown-result" },
+        queries: {
+          pathretry: { pages: [[localResult("stale-id", "retry me.txt")]], total: 1 }
+        }
+      })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "pathretry");
+    const staleRow = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `Boolean(document.querySelector('[data-testid="local-reveal-stale-id"]'))`, 1)
+    );
+    if (!staleRow) throw new Error("v018-l fixture row was not rendered");
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-reveal-stale-id"]').click()`, 1);
+    const pathRetryState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const acts = globalThis.__localNative.sent.filter((message) => message.op === 'act');
+          const toast = document.querySelector('.toast')?.textContent;
+          if (acts.length < 2 || !toast?.includes(${JSON.stringify(S.toast.revealed("retry me.txt"))})) return null;
+          return { acts, toast };
+        })()`,
+        1
+      )
+    );
+    check(
+      "v018-l. unknown-result retries reveal with the Windows path (HGH-1)",
+      pathRetryState?.acts[0]?.resultId === "stale-id"
+        && pathRetryState.acts[1]?.path === "C:\\Local Search\\retry me.txt"
+        && pathRetryState.acts[1]?.action === "reveal",
+      JSON.stringify(pathRetryState)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({
+        cancelDelayMs: 400,
+        queries: {
+          pagequery: { pages: [firstPage, secondPage], total: 22, moreDelayMs: 800 },
+          zeroquery: { pages: [[]], total: 0, delayMs: 400 }
+        }
+      })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "pagequery");
+    const moreReady = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `Boolean(document.querySelector('[data-testid="local-more"]'))`, 1)
+    );
+    if (!moreReady) throw new Error("v018-m more control was not rendered");
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-more"]').click()`, 1);
+    await setSearchQuery(cdp, hub.sessionId, "zeroquery");
+    const cancelledSamples = [];
+    const noneText = S.localSearch.none;
+    const pollDeadline = Date.now() + 4000;
+    let sawNone = false;
+    let noneHeldFrom = 0;
+    while (Date.now() < pollDeadline) {
+      const text = await evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="band-rows-local-search"]')?.textContent ?? ''`,
+        1
+      );
+      cancelledSamples.push(text);
+      if (String(text).includes("cancelled")) break;
+      if (String(text).includes(noneText)) {
+        sawNone = true;
+        if (!noneHeldFrom) noneHeldFrom = Date.now();
+        else if (Date.now() - noneHeldFrom >= 500) break;
+      } else {
+        noneHeldFrom = 0;
+      }
+      await sleep(25);
+    }
+    check(
+      "v018-m. page-add cancellation does not paint cancelled onto the next query (HGH-2)",
+      sawNone && cancelledSamples.every((text) => !String(text).includes("cancelled")),
+      JSON.stringify({ sawNone, samples: cancelledSamples })
+    );
+  }
+
+  async function runV019CloseAllTests() {
+    await resetHubFixture(cdp, control.sessionId);
+    hub = await openHub(cdp, control, extensionId);
+    await setTabstripScope(cdp, hub.sessionId, "all");
+    const v019EmptyToolbar = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const actions = document.querySelector('.tabstrip-actions');
+          const buttons = [...(actions?.querySelectorAll(':scope > button') ?? [])];
+          const closeAll = document.querySelector('[data-testid="tabstrip-close-all"]');
+          if (!actions || buttons.length !== 4 || !closeAll) return null;
+          if (closeAll.title !== ${JSON.stringify(S.tabstrip.nothingToCloseAll(S.kind.all))}) return null;
+          return {
+            order: [...actions.children].map((child) => child.dataset.testid || (child.classList.contains('tabstrip-scope') ? '.tabstrip-scope' : child.tagName)),
+            closeAll: {
+              text: closeAll.textContent.trim(),
+              title: closeAll.title.trim(),
+              ariaLabel: (closeAll.getAttribute('aria-label') ?? '').trim(),
+              svgCount: closeAll.querySelectorAll(':scope > svg').length,
+              disabled: closeAll.disabled,
+              state: closeAll.dataset.state
+            }
+          };
+        })()`,
+        1
+      )
+    );
+    check(
+      "v019-a. close-all is the fourth icon-only button with the scoped title",
+      stableStringify(v019EmptyToolbar?.order) === stableStringify([
+        "tabstrip-collapse",
+        "tabstrip-expand",
+        "tabstrip-close-duplicates",
+        "tabstrip-close-all",
+        ".tabstrip-scope"
+      ])
+        && v019EmptyToolbar.closeAll.text === ""
+        && v019EmptyToolbar.closeAll.svgCount === 1
+        && v019EmptyToolbar.closeAll.disabled === true
+        && v019EmptyToolbar.closeAll.state === "disabled"
+        && v019EmptyToolbar.closeAll.title === S.tabstrip.nothingToCloseAll(S.kind.all)
+        && v019EmptyToolbar.closeAll.ariaLabel === v019EmptyToolbar.closeAll.title,
+      JSON.stringify(v019EmptyToolbar)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v019At = Date.now();
+    const v019KeepUrl = `https://example.com/v019-keep-${v019At}`;
+    const v019CloseUrl = `${tabFixtureOrigin}/v019-close-${v019At}.html`;
+    const v019CloseUrlB = `${tabFixtureOrigin}/v019-close-b-${v019At}.html`;
+    const v019PinnedUrl = `${tabFixtureOrigin}/v019-pinned-${v019At}.html`;
+    const v019CloseTab = await openTab(cdp, control.sessionId, v019CloseUrl);
+    const v019CloseTabB = await openTab(cdp, control.sessionId, v019CloseUrlB);
+    const v019PinnedTab = await openTab(cdp, control.sessionId, v019PinnedUrl);
+    await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v019PinnedTab}, { pinned: true })`, 1);
+    const v019ExtraHub = await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.tabs.create({ url: chrome.runtime.getURL('src/newtab/index.html'), active: false }).then((tab) => tab.id)`,
+      1
+    );
+    hub = await openHub(cdp, control, extensionId);
+    await setTabstripScope(cdp, hub.sessionId, "all");
+    const v019HubTabId = await evalIn(cdp, hub.sessionId, "chrome.tabs.getCurrent().then((tab) => tab.id)", 1);
+    const v019Ready = await waitFor(async () => {
+      const tabsReady = await evalIn(cdp, control.sessionId, `(async () => {
+        const closeTabs = ${JSON.stringify([v019CloseTab, v019CloseTabB])};
+        const ids = [...closeTabs, ${v019PinnedTab}, ${v019ExtraHub}];
+        const tabs = await Promise.all(ids.map((id) => chrome.tabs.get(id)));
+        if (!tabs.every((tab) => tab.status === "complete" && !tab.pendingUrl && !tab.active)) return false;
+        const editing = await Promise.all(closeTabs.map((id) =>
+          chrome.tabs.sendMessage(id, { type: "quick-edit:status" }).then((reply) => reply?.editing).catch(() => null)
+        ));
+        return editing.every((value) => value === false);
+      })()`, 1);
+      return tabsReady && evalIn(cdp, hub.sessionId,
+        `document.querySelector('[data-testid="tabstrip-close-all"]')?.disabled === false`, 1);
+    });
+    if (!v019Ready) throw new Error("v019-b tab fixtures did not become ready");
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-all"]').click()`, 1);
+    let v019Observed;
+    const v019Closed = await waitFor(async () => {
+      v019Observed = await evalIn(
+        cdp,
+        control.sessionId,
+        `(async () => {
+          const closeGone = await chrome.tabs.get(${v019CloseTab}).then(() => false).catch(() => true);
+          const pinned = await chrome.tabs.get(${v019PinnedTab}).then((tab) => tab.pinned).catch(() => false);
+          const hubPresent = await chrome.tabs.get(${v019HubTabId}).then(() => true).catch(() => false);
+          const extraGone = await chrome.tabs.get(${v019ExtraHub}).then(() => false).catch(() => true);
+          const all = await chrome.storage.local.get(null);
+          const closeSets = Object.entries(all).filter(([key]) => key.startsWith('closeset:')).map(([, value]) => value);
+          const undo = all['undo:lastClosed'];
+          return { closeGone, pinned, hubPresent, extraGone, closeSets, undo };
+        })()`,
+        1
+      );
+      const current = v019Observed;
+      return current?.closeGone && current.pinned && current.hubPresent && current.extraGone && current.closeSets.length === 1
+        ? current : null;
+    });
+    const v019Set = v019Closed?.closeSets?.[0];
+    const v019Block = v019Set
+      ? await waitFor(() =>
+        evalIn(
+          cdp,
+          hub.sessionId,
+          `(() => {
+            const band = document.querySelector('[data-testid="band-recent"]');
+            const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+            if (!band || !block) return null;
+            const first = band.querySelector('[data-testid="close-set-list"] > .close-set-block');
+            return {
+              firstId: first?.dataset.closeSetId ?? null,
+              heading: (block.querySelector('.close-set-title')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+              expanded: block.dataset.expanded
+            };
+          })()`,
+          1
+        )
+      )
+      : null;
+    const expectedTime = `${String(new Date(v019Set?.at ?? v019At).getHours()).padStart(2, "0")}:${String(new Date(v019Set?.at ?? v019At).getMinutes()).padStart(2, "0")}`;
+    check(
+      "v019-b. close-all keeps hub and pinned tabs, saves a closeset, and shows it first in recent",
+      Boolean(v019Ready)
+        && v019Closed?.closeGone
+        && v019Closed?.pinned
+        && v019Closed?.hubPresent
+        && v019Closed?.extraGone
+        && v019Closed?.undo?.label === "全閉じ"
+        && v019Set?.items?.some((item) => item.url === v019CloseUrl)
+        && v019Block?.firstId === v019Set?.id
+        && v019Block?.expanded === "false"
+        && String(v019Block?.heading).includes(S.closeSet.heading(expectedTime, v019Set?.items?.length ?? 0)),
+      JSON.stringify({ v019Closed, v019Block, expectedTime, observed: v019Closed ? undefined : v019Observed })
+    );
+    if (!v019Set) throw new Error("v019-b close set missing");
+
+    const v019Expanded = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+          const toggle = document.querySelector('[data-testid="closeset-toggle-${v019Set.id}"]');
+          if (!block || !toggle) return null;
+          if (block.dataset.expanded !== 'true') toggle.click();
+          const rows = [...block.querySelectorAll('.hub-row')];
+          if (!rows.length) return null;
+          if (!block.querySelector('[data-testid^="remove-"]')) return null;
+          const pin = block.querySelector('[data-testid^="pin-"]');
+          if (pin) pin.click();
+          return {
+            rowCount: rows.length,
+            actions: [...block.querySelectorAll('.row-actions button')].map((button) => button.dataset.testid ?? ''),
+            hasLater: Boolean(block.querySelector('[data-testid^="later-"]')),
+            hasPin: Boolean(block.querySelector('[data-testid^="pin-"]'))
+          };
+        })()`,
+        1
+      )
+    );
+    const v019CsAfterPin = await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.get(['index:newtab', 'index:panel']).then((got) => {
+        const ids = [...(got['index:newtab'] ?? []), ...(got['index:panel'] ?? [])]
+          .map((entry) => entry && entry.id)
+          .filter((id) => typeof id === 'string' && id.startsWith('cs'));
+        return ids;
+      })`,
+      1
+    );
+    const v019RowClick = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+          const row = block?.querySelector('.hub-row');
+          if (!block || !row) return null;
+          row.click();
+          return true;
+        })()`,
+        1
+      )
+    );
+    const v019AfterFirst = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+          const rows = block?.querySelectorAll('.hub-row').length ?? 0;
+          const before = ${v019Expanded?.rowCount ?? 0};
+          if (before <= 1) return block ? null : { present: false, rows: 0 };
+          if (block && rows === before - 1) return { present: true, rows };
+          if (!block && before > 1) return { present: false, rows: 0 };
+          return null;
+        })()`,
+        1
+      )
+    );
+    if (v019AfterFirst?.present) {
+      await evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+          for (const row of [...(block?.querySelectorAll('.hub-row') ?? [])]) row.click();
+          return true;
+        })()`,
+        1
+      );
+    }
+    const v019RowGone = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-testid="closeset-${v019Set.id}"]');
+          return block ? null : { present: false, rows: 0 };
+        })()`,
+        1
+      )
+    );
+    const v019CsAfterOpen = await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.get(['index:newtab', 'index:panel']).then((got) => {
+        const ids = [...(got['index:newtab'] ?? []), ...(got['index:panel'] ?? [])]
+          .map((entry) => entry && entry.id)
+          .filter((id) => typeof id === 'string' && id.startsWith('cs'));
+        return ids;
+      })`,
+      1
+    );
+    check(
+      "v019-c. opening a close-set row removes it, and emptying the set removes the block",
+      Boolean(v019Expanded)
+        && v019Expanded.hasLater === false
+        && v019Expanded.hasPin === false
+        && !v019Expanded.actions.some((id) => id.startsWith("later-") || id.startsWith("pin-"))
+        && Array.isArray(v019CsAfterPin) && v019CsAfterPin.length === 0
+        && Boolean(v019RowClick)
+        && v019AfterFirst
+        && (v019Expanded.rowCount <= 1 || v019AfterFirst.present === true)
+        && v019RowGone?.present === false
+        && Array.isArray(v019CsAfterOpen) && v019CsAfterOpen.length === 0,
+      JSON.stringify({ v019Expanded, v019CsAfterPin, v019RowClick, v019AfterFirst, v019RowGone, v019CsAfterOpen })
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v019DismissUrl = `${tabFixtureOrigin}/v019-dismiss-${Date.now()}.html`;
+    hub = await openHub(cdp, control, extensionId);
+    await setTabstripScope(cdp, hub.sessionId, "all");
+    const v019HubWindow = await evalIn(
+      cdp,
+      hub.sessionId,
+      "chrome.tabs.getCurrent().then((tab) => ({ id: tab.id, windowId: tab.windowId }))",
+      1
+    );
+    const v019DismissTab = await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.tabs.create({ url: ${JSON.stringify(v019DismissUrl)}, windowId: ${v019HubWindow.windowId}, active: false }).then((tab) => tab.id)`,
+      1
+    );
+    const v019DismissReady = await waitFor(async () => {
+      const loaded = await evalIn(cdp, control.sessionId,
+        `chrome.tabs.get(${v019DismissTab}).then((tab) => tab.status === "complete" && !tab.pendingUrl)`, 1);
+      return loaded && evalIn(cdp, hub.sessionId,
+        `document.querySelector('[data-testid="tabstrip-close-all"]')?.disabled === false`, 1);
+    });
+    if (!v019DismissReady) throw new Error(`v019-d close-all stayed disabled hub=${JSON.stringify(v019HubWindow)} tab=${v019DismissTab}`);
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-all"]').click()`, 1);
+    const v019DismissStored = await waitFor(() =>
+      evalIn(
+        cdp,
+        control.sessionId,
+        `chrome.storage.local.get(null).then((all) => {
+          const ids = Object.keys(all).filter((key) => key.startsWith('closeset:')).map((key) => key.slice('closeset:'.length));
+          return ids[0] ?? null;
+        })`,
+        1
+      )
+    );
+    if (!v019DismissStored) throw new Error("v019-d close set was not saved");
+    await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const band = document.querySelector('[data-testid="band-recent"]');
+        if (band?.dataset.collapsed === 'true') document.querySelector('[data-testid="band-toggle-recent"]')?.click();
+        return true;
+      })()`,
+      1
+    );
+    const v019DismissId = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="closeset-${v019DismissStored}"]')?.dataset.closeSetId ?? null`,
+        1
+      )
+    );
+    if (!v019DismissId) throw new Error(`v019-d close set block was not rendered stored=${v019DismissStored}`);
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="closeset-dismiss-${v019DismissId}"]')?.click()`, 1);
+    const v019Dismissed = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `!document.querySelector('[data-testid="closeset-${v019DismissId}"]')`, 1)
+    );
+    const v019UndoReady = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const toast = document.querySelector('.toast > span')?.textContent ?? '';
+          const undo = document.querySelector('[data-testid="toast-undo"]');
+          return toast.includes(${JSON.stringify(S.toast.closeSetDismissed)}) && undo ? true : null;
+        })()`,
+        1
+      )
+    );
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="toast-undo"]')?.click()`, 1);
+    const v019Restored = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `Boolean(document.querySelector('[data-testid="closeset-${v019DismissId}"]'))`, 1)
+    );
+    if (!v019UndoReady) throw new Error("v019-d undo control was not rendered");
+    check(
+      "v019-d. dismissing a close set is undone from the toast",
+      v019DismissId === v019DismissStored && Boolean(v019Dismissed) && Boolean(v019Restored),
+      JSON.stringify({ v019DismissId, v019DismissStored, v019Dismissed, v019Restored, closedTab: v019DismissTab })
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v019DupUrl = `${tabFixtureOrigin}/v019-dup-${Date.now()}.html`;
+    const v019DupA = await openTab(cdp, control.sessionId, v019DupUrl);
+    const v019DupB = await openTab(cdp, control.sessionId, v019DupUrl);
+    const v019DupExtraHub = await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.tabs.create({ url: 'chrome://newtab/', active: false }).then((tab) => tab.id)`,
+      1
+    );
+    hub = await openHub(cdp, control, extensionId);
+    const v019DupHubId = await evalIn(cdp, hub.sessionId, "chrome.tabs.getCurrent().then((tab) => tab.id)", 1);
+    await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-duplicates"]')?.disabled === false`, 1)
+    );
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-duplicates"]').click()`, 1);
+    const v019DupSweep = await waitFor(() =>
+      evalIn(
+        cdp,
+        control.sessionId,
+        `(async () => {
+          const extraGone = await chrome.tabs.get(${v019DupExtraHub}).then(() => false).catch(() => true);
+          const hubPresent = await chrome.tabs.get(${v019DupHubId}).then(() => true).catch(() => false);
+          return extraGone && hubPresent ? { extraGone, hubPresent } : null;
+        })()`,
+        1
+      )
+    );
+    check(
+      "v019-e. close-duplicates also sweeps other hub pages and keeps the current hub",
+      Boolean(v019DupSweep?.extraGone) && Boolean(v019DupSweep?.hubPresent),
+      JSON.stringify({ v019DupSweep, v019DupA, v019DupB })
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v019PinEntry = fixtureEntry({
+      id: "v019-pin-state",
+      url: `https://example.com/v019-pin-state-${Date.now()}`,
+      title: "v019 pin state",
+      at: Date.now()
+    });
+    v019PinEntry.pinned = true;
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({ ...${JSON.stringify(entryRecord([v019PinEntry]))}, 'index:newtab': ${JSON.stringify([v019PinEntry])} })`
+    );
+    hub = await openHub(cdp, control, extensionId);
+    const v019States = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const pin = document.querySelector('[data-testid="pin-v019-pin-state"]');
+          const closeAll = document.querySelector('[data-testid="tabstrip-close-all"]');
+          if (!pin || !closeAll) return null;
+          return { pin: pin.dataset.state, closeAll: closeAll.dataset.state, closeAllDisabled: closeAll.disabled };
+        })()`,
+        1
+      )
+    );
+    check(
+      "v019-f. data-state is on for a pinned row and disabled for close-all with zero targets",
+      v019States?.pin === "on" && v019States?.closeAll === "disabled" && v019States?.closeAllDisabled === true,
+      JSON.stringify(v019States)
+    );
+
+    const v019Emoji = await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const buttons = [...document.querySelectorAll('.hub-row .row-actions button')];
+        return buttons.map((button) => ({
+          testid: button.dataset.testid,
+          text: button.textContent.trim(),
+          svg: button.querySelectorAll('svg').length
+        }));
+      })()`,
+      1
+    );
+    check(
+      "v019-g. row action buttons have no emoji text, only SVG",
+      Array.isArray(v019Emoji) && v019Emoji.length > 0 && v019Emoji.every((button) => button.text === "" && button.svg >= 1),
+      JSON.stringify(v019Emoji)
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v019Now = Date.now();
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({
+        'closeset:old14': {
+          id: 'old14',
+          at: ${v019Now - 15 * 24 * 60 * 60 * 1000},
+          kind: 'all',
+          name: '全閉じ 00:00',
+          items: [{ url: 'https://example.com/old14', title: 'old14', kind: 'web', group: 'example.com' }],
+          reopenedUrls: []
+        },
+        'closeset:fresh14': {
+          id: 'fresh14',
+          at: ${v019Now},
+          kind: 'all',
+          name: '全閉じ 12:00',
+          items: [{ url: 'https://example.com/fresh14', title: 'fresh14', kind: 'web', group: 'example.com' }],
+          reopenedUrls: []
+        }
+      })`
+    );
+    hub = await openHub(cdp, control, extensionId);
+    const v019Prune = await waitFor(() =>
+      evalIn(
+        cdp,
+        control.sessionId,
+        `chrome.storage.local.get(null).then((all) => {
+          const ids = Object.keys(all).filter((key) => key.startsWith('closeset:')).map((key) => key.slice('closeset:'.length));
+          return ids.includes('fresh14') && !ids.includes('old14') ? ids : null;
+        })`,
+        1
+      )
+    );
+    check(
+      "v019-h. close sets older than 14 days are pruned on hub startup",
+      Array.isArray(v019Prune) && v019Prune.includes("fresh14") && !v019Prune.includes("old14"),
+      JSON.stringify(v019Prune)
+    );
+  }
+
+  async function runV020HoverPathFaviconTests() {
+    await resetHubFixture(cdp, control.sessionId);
+    const v020At = Date.now();
+    const v020LeftUrl = `https://example.com/v020-left-${v020At}`;
+    const v020RightUrl = `https://example.com/v020-right-${v020At}`;
+    const v020Left = fixtureEntry({
+      id: "v020-preview-left",
+      url: v020LeftUrl,
+      title: "V020 left",
+      at: v020At
+    });
+    const v020Right = fixtureEntry({
+      id: "v020-preview-right",
+      url: v020RightUrl,
+      title: "V020 right",
+      at: v020At - 1
+    });
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({ ...${JSON.stringify(entryRecord([v020Left, v020Right]))}, 'index:newtab': ${JSON.stringify([v020Left, v020Right])} })`
+    );
+    hub = await openHub(cdp, control, extensionId);
+    const v020RowsReady = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const left = document.querySelector('[data-entry-id="v020-preview-left"]');
+          const right = document.querySelector('[data-entry-id="v020-preview-right"]');
+          if (!left || !right) return null;
+          left.style.position = 'fixed';
+          left.style.left = '40px';
+          left.style.top = '180px';
+          left.style.width = '280px';
+          left.style.zIndex = '10';
+          right.style.position = 'fixed';
+          right.style.left = '360px';
+          right.style.top = '180px';
+          right.style.width = '280px';
+          right.style.zIndex = '5';
+          return true;
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    const hoveredLeft = v020RowsReady && await hoverEntry(cdp, hub.sessionId, "v020-preview-left");
+    const leftCard = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left' ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    const clickThrough = leftCard && await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const card = document.querySelector('[data-testid="preview-card"]');
+        const right = document.querySelector('[data-entry-id="v020-preview-right"]');
+        if (!card || !right) return null;
+        const cardRect = card.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        const x = rightRect.left + rightRect.width / 2;
+        const y = rightRect.top + rightRect.height / 2;
+        const overlaps = x >= cardRect.left && x <= cardRect.right && y >= cardRect.top && y <= cardRect.bottom;
+        const hit = document.elementFromPoint(x, y);
+        const row = hit instanceof Element ? hit.closest('[data-entry-id]') : null;
+        if (overlaps && row) {
+          hit.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y, view: window }));
+        }
+        return {
+          overlaps,
+          hitTestId: hit instanceof Element ? hit.getAttribute('data-testid') : null,
+          hitTag: hit instanceof Element ? hit.tagName : null,
+          fromPointId: row?.dataset.entryId ?? null
+        };
+      })()`,
+      1
+    );
+    const openedRightTab = clickThrough?.fromPointId === "v020-preview-right" && await waitFor(() =>
+      evalIn(
+        cdp,
+        control.sessionId,
+        `chrome.tabs.query({ url: ${JSON.stringify(v020RightUrl)} }).then((tabs) => tabs.length ? tabs.length : null)`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-a. preview card does not capture clicks on the row beneath it",
+      Boolean(hoveredLeft) &&
+        Boolean(leftCard) &&
+        clickThrough?.overlaps &&
+        clickThrough.fromPointId === "v020-preview-right" &&
+        Boolean(openedRightTab),
+      JSON.stringify({ clickThrough, openedRightTab })
+    );
+
+    await hoverEntry(cdp, hub.sessionId, "v020-preview-left");
+    await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left' ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    await leaveHubRows(cdp, hub.sessionId);
+    const hiddenAfterLeave = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, "!document.querySelector('[data-testid=\"preview-card\"]')", 1),
+      200,
+      25
+    );
+    await hoverEntry(cdp, hub.sessionId, "v020-preview-left");
+    const cardForStay = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const card = document.querySelector('[data-testid="preview-card"]');
+          if (card?.dataset.previewEntryId !== 'v020-preview-left') return null;
+          const rect = card.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + Math.min(24, rect.height / 2) };
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    if (cardForStay) {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: cardForStay.x, y: cardForStay.y }, hub.sessionId);
+    }
+    const goneAfterCardMove = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId !== 'v020-preview-left'`,
+        1
+      ),
+      200,
+      25
+    );
+    check(
+      "v020-b. leaving a row hides the preview within 200ms and moving onto the card does not keep it",
+      Boolean(hiddenAfterLeave) && Boolean(cardForStay) && Boolean(goneAfterCardMove),
+      JSON.stringify({ hiddenAfterLeave, cardForStay, goneAfterCardMove })
+    );
+
+    await leaveHubRows(cdp, hub.sessionId);
+    await evalIn(
+      cdp,
+      hub.sessionId,
+      `document.querySelector('[data-entry-id="v020-preview-left"]')?.focus()`,
+      1
+    );
+    const keyboardShown = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left' ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    const keyboardPreviewState = keyboardShown && await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const row = document.querySelector('[data-entry-id="v020-preview-left"]');
+        const other = document.querySelector('[data-entry-id="v020-preview-right"]');
+        const search = document.querySelector('[data-testid="hub-search"]');
+        search?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+        const afterElsewhere = document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left';
+        other?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+        const afterOtherRow = document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left';
+        row?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+        const afterOwnRow = document.querySelector('[data-testid="preview-card"]')?.dataset.previewEntryId === 'v020-preview-left';
+        return {
+          afterElsewhere,
+          afterOtherRow,
+          afterOwnRow,
+          focused: document.activeElement === row
+        };
+      })()`,
+      1
+    );
+    check(
+      "v020-l1. a keyboard-opened preview is not closed by mouseout of its row or elsewhere",
+      Boolean(keyboardShown) &&
+        Boolean(keyboardPreviewState?.afterElsewhere) &&
+        Boolean(keyboardPreviewState.afterOtherRow) &&
+        Boolean(keyboardPreviewState.afterOwnRow) &&
+        Boolean(keyboardPreviewState.focused),
+      JSON.stringify({ keyboardShown, keyboardPreviewState })
+    );
+
+    await resetHubFixture(cdp, control.sessionId);
+    const v020Dir = {
+      resultId: "v020-dir-open",
+      name: "Reports",
+      displayParent: "C:\\Users\\demo",
+      kind: "directory",
+      size: null,
+      modified: "2026-09-02T00:55:00Z",
+      allowedActions: ["reveal", "open"]
+    };
+    hub = await openHub(cdp, control, extensionId, {
+      nativeScript: localSearchNativeMockScript({
+        queries: {
+          pagequery: { pages: [[]], total: 0 },
+          Reports: { pages: [[v020Dir]], total: 1 }
+        },
+        actStateByNeedle: {
+          "missing-folder": "not-found",
+          "denied-folder": "denied",
+          "unopenable-folder": "invalid-request"
+        }
+      })
+    });
+    await setSearchQuery(cdp, hub.sessionId, "C:\\Users\\demo\\reports");
+    const pathRow = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const row = document.querySelector('[data-testid="local-path-row"]');
+          const open = document.querySelector('[data-testid="local-path-open"]');
+          const first = document.querySelector('[data-testid="band-rows-local-search"]')?.firstElementChild;
+          return row && open && first === row
+            ? { kind: row.getAttribute('data-path-kind'), text: open.textContent }
+            : null;
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    if (pathRow) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-path-open"]').click()`, 1);
+    }
+    const openedFolder = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `globalThis.__localNative.sent.find((message) => message.op === 'act' && message.action === 'open' && message.path === 'C:\\\\Users\\\\demo\\\\reports') ?? null`,
+        1
+      ),
+      15000,
+      25
+    );
+    await setSearchQuery(cdp, hub.sessionId, "file:///C:/Users/demo/x.html");
+    const fileChoices = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const row = document.querySelector('[data-testid="local-path-row"]');
+          const reveal = document.querySelector('[data-testid="local-path-reveal"]');
+          const openFile = document.querySelector('[data-testid="local-path-open-file"]');
+          return row?.getAttribute('data-path-kind') === 'file' && reveal && openFile
+            ? { reveal: reveal.textContent, openFile: openFile.textContent }
+            : null;
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-c. a typed folder path opens via act open, and a file URL offers reveal plus open",
+      pathRow?.kind === "directory" &&
+        Boolean(openedFolder) &&
+        fileChoices?.openFile === S.localSearch.openFile,
+      JSON.stringify({ pathRow, openedFolder, fileChoices })
+    );
+
+    await setSearchQuery(cdp, hub.sessionId, "C:\\Users\\demo\\missing-folder");
+    const missingRow = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="local-path-open"]')?.textContent.includes('missing-folder') ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    if (missingRow) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-path-open"]').click()`, 1);
+    }
+    const missingText = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="local-path-error"]')?.textContent === ${JSON.stringify(S.localSearch.pathNotFound)} ? ${JSON.stringify(S.localSearch.pathNotFound)} : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    const missingLayout = missingText && await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const row = document.querySelector('[data-testid="local-path-row"]');
+        const error = document.querySelector('[data-testid="local-path-error"]');
+        if (!row || !error) return null;
+        const rowBox = row.getBoundingClientRect();
+        const errorBox = error.getBoundingClientRect();
+        return {
+          below: errorBox.top >= rowBox.bottom - 0.5,
+          leftAligned: Math.abs(errorBox.left - rowBox.left) <= 1,
+          rowLeft: rowBox.left,
+          errorLeft: errorBox.left,
+          rowBottom: rowBox.bottom,
+          errorTop: errorBox.top
+        };
+      })()`,
+      1
+    );
+    await setSearchQuery(cdp, hub.sessionId, "C:\\Users\\demo\\denied-folder");
+    const deniedRow = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="local-path-open"]')?.textContent.includes('denied-folder') ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    if (deniedRow) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-path-open"]').click()`, 1);
+    }
+    const deniedText = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="local-path-error"]')?.textContent === ${JSON.stringify(S.localSearch.pathDenied)} ? ${JSON.stringify(S.localSearch.pathDenied)} : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-d. typed path not-found and denied responses render under the path row",
+      missingText === S.localSearch.pathNotFound &&
+        deniedText === S.localSearch.pathDenied &&
+        Boolean(missingLayout?.below) &&
+        Boolean(missingLayout?.leftAligned),
+      JSON.stringify({ missingText, deniedText, missingLayout })
+    );
+
+    await setSearchQuery(cdp, hub.sessionId, "C:\\Users\\demo\\unopenable-folder");
+    const unopenableRow = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('[data-testid="local-path-open"]')?.textContent.includes('unopenable-folder') ? true : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    if (unopenableRow) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-path-open"]').click()`, 1);
+    }
+    const unopenableToast = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `document.querySelector('.toast')?.textContent === ${JSON.stringify(S.toast.pathUnopenable)} ? ${JSON.stringify(S.toast.pathUnopenable)} : null`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-l3. invalid-request from open/reveal becomes a friendly toast, never the raw state",
+      unopenableToast === S.toast.pathUnopenable,
+      JSON.stringify({ unopenableToast })
+    );
+
+    await setSearchQuery(cdp, hub.sessionId, "Reports");
+    const dirRowReady = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, `Boolean(document.querySelector('[data-testid="local-row-v020-dir-open"]'))`, 1),
+      15000,
+      25
+    );
+    if (dirRowReady) {
+      await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-row-v020-dir-open"]').click()`, 1);
+    }
+    const directoryOpen = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `globalThis.__localNative.sent.find((message) => message.op === 'act' && message.action === 'open' && message.resultId === 'v020-dir-open') ?? null`,
+        1
+      ),
+      15000,
+      25
+    );
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="local-reveal-v020-dir-open"]').click()`, 1);
+    const directoryReveal = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `globalThis.__localNative.sent.find((message) => message.op === 'act' && message.action === 'reveal' && message.resultId === 'v020-dir-open') ?? null`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-e. a directory search row opens itself and the folder button still reveals",
+      Boolean(directoryOpen) && Boolean(directoryReveal),
+      JSON.stringify({ directoryOpen, directoryReveal })
+    );
+
+    const bandIconState = await evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const toggle = document.querySelector('[data-testid="band-toggle-local-search"]');
+        const hint = document.querySelector('[data-testid="local-search-scope-hint"]');
+        return {
+          text: toggle?.textContent ?? '',
+          svg: Boolean(toggle?.querySelector('svg')),
+          emoji: (toggle?.textContent ?? '').includes('💽'),
+          hint: hint?.getAttribute('title') ?? null
+        };
+      })()`,
+      1
+    );
+    check(
+      "v020-g. local band heading uses a folder SVG and no disk emoji",
+      Boolean(bandIconState?.svg) && bandIconState.emoji === false,
+      JSON.stringify(bandIconState)
+    );
+    check(
+      "v020-h. local band heading exposes the scope tooltip",
+      bandIconState?.hint === S.localSearch.scopeHint,
+      JSON.stringify(bandIconState)
+    );
+
+    await evalIn(
+      cdp,
+      hub.sessionId,
+      `document.querySelector('[data-testid=${JSON.stringify(`bookmark-folder-${bookmarkFixture.folderId}`)}]')?.click()`,
+      1
+    );
+    const bookmarkFaviconState = await waitFor(() =>
+      evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const link = document.querySelector('[data-testid=${JSON.stringify(`bookmark-item-link-${bookmarkFixture.linkId}`)}]');
+          if (!link) return null;
+          return {
+            img: Boolean(link.querySelector('img.favicon, img[data-type-icon="web-favicon"]')),
+            globe: Boolean(link.querySelector('[data-type-icon="web-fallback"]')),
+            height: link.getBoundingClientRect().height
+          };
+        })()`,
+        1
+      ),
+      15000,
+      25
+    );
+    check(
+      "v020-f. bookmark dropdown links include a favicon or globe fallback",
+      Boolean(bookmarkFaviconState) &&
+        (bookmarkFaviconState.img || bookmarkFaviconState.globe) &&
+        bookmarkFaviconState.height === 30,
+      JSON.stringify(bookmarkFaviconState)
+    );
+  }
+
+  async function runV021RecentMetaTests() {
+    await resetHubFixture(cdp, control.sessionId);
+    const v021Now = Date.now();
+    const v021OpenUrl = `https://example.com/v021-open-${v021Now}`;
+    await openTab(cdp, control.sessionId, v021OpenUrl);
+    const v021Open = await waitForEntry(cdp, control.sessionId, v021OpenUrl);
+    const v021Today = fixtureEntry({
+      id: "v021-meta-today",
+      url: `https://example.com/v021-today-${v021Now}`,
+      title: "V021 opened minutes ago",
+      at: v021Now - 5 * 60 * 1000
+    });
+    v021Today.visitCount = 5;
+    const v021Earlier = fixtureEntry({
+      id: "v021-meta-earlier",
+      url: `https://example.com/v021-earlier-${v021Now}`,
+      title: "V021 opened three days ago",
+      at: v021Now - 3 * 24 * 60 * 60 * 1000
+    });
+    v021Earlier.visitCount = 12;
+    const v021Pinned = fixtureEntry({
+      id: "v021-meta-pinned",
+      url: "file:///C:/e2e/v021/pinned.html",
+      kind: "html",
+      title: "V021 pinned",
+      at: v021Now - 2 * 60 * 60 * 1000
+    });
+    v021Pinned.pinned = true;
+    v021Pinned.visitCount = 3;
+    const v021Later = fixtureEntry({
+      id: "v021-meta-later",
+      url: `https://example.com/v021-later-${v021Now}`,
+      title: "V021 parked for later",
+      at: v021Now - 24 * 60 * 60 * 1000
+    });
+    v021Later.later = true;
+    v021Later.laterAt = v021Now - 60 * 1000;
+    v021Later.visitCount = 4;
+    const v021Entries = [v021Today, v021Earlier, v021Pinned, v021Later];
+    const v021CloseSetId = "v021cs";
+    const v021CloseSetRowId = `cs${v021CloseSetId}0`;
+    await evalIn(
+      cdp,
+      control.sessionId,
+      `chrome.storage.local.set({
+        ...${JSON.stringify(entryRecord(v021Entries))},
+        'index:newtab': ${JSON.stringify(v021Entries)},
+        'closeset:${v021CloseSetId}': {
+          id: '${v021CloseSetId}',
+          at: ${v021Now - 10 * 60 * 1000},
+          kind: 'all',
+          name: 'V021 close set',
+          items: [{ url: 'https://example.com/v021-closed-${v021Now}', title: 'V021 closed together', kind: 'web', group: 'example.com' }],
+          reopenedUrls: []
+        }
+      })`
+    );
+    hub = await openHub(cdp, control, extensionId);
+    await leaveHubRows(cdp, hub.sessionId);
+    // "Shown" means laid out and painted: rect, visibility, and opacity of the
+    // element itself and, for buttons, of the .row-actions wrapper too.
+    const v021ReadRow = (entryId) => `(() => {
+      const row = document.querySelector('[data-entry-id=${JSON.stringify(entryId)}]');
+      if (!row) return null;
+      const painted = (element) => {
+        if (!element) return false;
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0 && style.visibility === 'visible' && Number(style.opacity) > 0;
+      };
+      const meta = row.querySelector('.row-meta');
+      const time = meta?.querySelector('time');
+      const actions = row.querySelector('.row-actions');
+      const buttons = actions ? [...actions.querySelectorAll('button')] : [];
+      return {
+        testid: row.dataset.testid,
+        label: row.getAttribute('aria-label'),
+        hasMeta: Boolean(meta),
+        text: meta?.textContent ?? null,
+        stamp: time?.textContent ?? null,
+        dateTime: time?.getAttribute('datetime') ?? null,
+        metaShown: painted(meta),
+        buttonCount: buttons.length,
+        shownButtons: buttons.filter((button) => painted(actions) && painted(button)).map((button) => button.dataset.testid),
+        hovered: row.matches(':hover'),
+        focused: row.contains(document.activeElement)
+      };
+    })()`;
+    const v021Rest = await waitFor(async () => {
+      const today = await evalIn(cdp, hub.sessionId, v021ReadRow(v021Today.id), 1);
+      const earlier = await evalIn(cdp, hub.sessionId, v021ReadRow(v021Earlier.id), 1);
+      const pinned = await evalIn(cdp, hub.sessionId, v021ReadRow(v021Pinned.id), 1);
+      const later = await evalIn(cdp, hub.sessionId, v021ReadRow(v021Later.id), 1);
+      const open = v021Open ? await evalIn(cdp, hub.sessionId, v021ReadRow(v021Open.entry.id), 1) : null;
+      if (!(today?.buttonCount === 3 && earlier?.buttonCount === 3 && pinned?.buttonCount === 4 && later?.buttonCount === 3 && open?.buttonCount === 3)) return null;
+      const expanded = await evalIn(
+        cdp,
+        hub.sessionId,
+        `(() => {
+          const block = document.querySelector('[data-close-set-id=${JSON.stringify(v021CloseSetId)}]');
+          if (!block) return false;
+          if (block.dataset.expanded !== 'true') document.querySelector('[data-testid="closeset-toggle-${v021CloseSetId}"]')?.click();
+          return true;
+        })()`,
+        1
+      );
+      if (!expanded) return null;
+      const closeSetRow = await evalIn(cdp, hub.sessionId, v021ReadRow(v021CloseSetRowId), 1);
+      return closeSetRow ? { today, earlier, pinned, later, open, closeSetRow, readAt: Date.now() } : null;
+    });
+    // Independent oracle: the stamp rule written out again here rather than
+    // imported from strings.ts, evaluated at both ends of the window in which
+    // the hub could have rendered, so a midnight in between cannot fail the run.
+    const v021Pad = (part) => String(part).padStart(2, "0");
+    const v021Oracle = (entry, nowMs) => {
+      const at = new Date(entry.lastSeenAt);
+      const now = new Date(nowMs);
+      const dayOf = (date) => [date.getFullYear(), date.getMonth(), date.getDate()].join("-");
+      const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      const clock = `${v021Pad(at.getHours())}:${v021Pad(at.getMinutes())}`;
+      const calendar = `${at.getFullYear() === now.getFullYear() ? "" : `${at.getFullYear()}/`}${at.getMonth() + 1}/${at.getDate()} ${clock}`;
+      const stamp = dayOf(at) === dayOf(now) ? S.rowMeta.today(clock) : dayOf(at) === dayOf(yesterday) ? S.rowMeta.yesterday(clock) : calendar;
+      const visits = S.rowMeta.visits(entry.visitCount);
+      return {
+        stamp,
+        text: `${stamp}·${visits}`,
+        dateTime: at.toISOString(),
+        label: `${S.action.openNew}: ${entry.title}${S.rowMeta.label(stamp, visits)}`
+      };
+    };
+    const v021RestMatches = (state, entry) => {
+      if (!state || state.testid !== `row-recent-${entry.id}` || !state.metaShown || state.hovered || state.focused) return false;
+      return [v021Now, v021Rest.readAt].some((nowMs) => {
+        const expected = v021Oracle(entry, nowMs);
+        return state.stamp === expected.stamp && state.text === expected.text && state.dateTime === expected.dateTime && state.label === expected.label;
+      });
+    };
+    check(
+      "v021-a. recent rows show the last-open stamp and visit count at rest; open, later, and close-set rows do not",
+      Boolean(v021Rest)
+        && v021RestMatches(v021Rest.today, v021Today)
+        && v021RestMatches(v021Rest.earlier, v021Earlier)
+        && v021RestMatches(v021Rest.pinned, v021Pinned)
+        && /^(\d{4}\/)?\d{1,2}\/\d{1,2} \d{2}:\d{2}$/.test(v021Rest.earlier.stamp)
+        && JSON.stringify(v021Rest.today.shownButtons) === "[]"
+        && JSON.stringify(v021Rest.pinned.shownButtons) === JSON.stringify([`pin-${v021Pinned.id}`])
+        && v021Rest.open.testid === `row-open-${v021Open.entry.id}` && v021Rest.open.hasMeta === false
+        && v021Rest.later.testid === `row-later-${v021Later.id}` && v021Rest.later.hasMeta === false
+        && v021Rest.closeSetRow.testid === `row-recent-${v021CloseSetRowId}` && v021Rest.closeSetRow.hasMeta === false,
+      JSON.stringify({
+        rest: v021Rest,
+        expected: v021Rest ? Object.fromEntries([v021Today, v021Earlier, v021Pinned].map((entry) => [entry.id, v021Oracle(entry, v021Rest.readAt)])) : null
+      })
+    );
+
+    const v021Hovered = await hoverEntry(cdp, hub.sessionId, v021Today.id);
+    const v021Hover = v021Hovered && await waitFor(() =>
+      evalIn(cdp, hub.sessionId, v021ReadRow(v021Today.id), 1).then((state) => (
+        state?.hovered && state.hasMeta && !state.metaShown && state.shownButtons.length === state.buttonCount ? state : null
+      )),
+      15000,
+      25
+    );
+    await leaveHubRows(cdp, hub.sessionId);
+    const v021Left = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, v021ReadRow(v021Today.id), 1).then((state) => (
+        state && !state.hovered && state.metaShown && state.shownButtons.length === 0 ? state : null
+      )),
+      15000,
+      25
+    );
+    check(
+      "v021-b. hovering a recent row swaps the stamp for its painted action buttons, and leaving restores the stamp",
+      Boolean(v021Hover)
+        && JSON.stringify(v021Hover.shownButtons) === JSON.stringify([`later-${v021Today.id}`, `pin-${v021Today.id}`, `remove-${v021Today.id}`])
+        && Boolean(v021Left),
+      JSON.stringify({ hover: v021Hover, left: v021Left })
+    );
+
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-entry-id=${JSON.stringify(v021Pinned.id)}]')?.focus()`, 1);
+    const v021Focus = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, v021ReadRow(v021Pinned.id), 1).then((state) => (
+        state?.focused && !state.hovered && !state.metaShown && state.shownButtons.length === state.buttonCount ? state : null
+      )),
+      15000,
+      25
+    );
+    await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="hub-search"]')?.focus()`, 1);
+    const v021Blur = await waitFor(() =>
+      evalIn(cdp, hub.sessionId, v021ReadRow(v021Pinned.id), 1).then((state) => (
+        state && !state.focused && state.metaShown && JSON.stringify(state.shownButtons) === JSON.stringify([`pin-${v021Pinned.id}`]) ? state : null
+      )),
+      15000,
+      25
+    );
+    check(
+      "v021-c. keyboard focus swaps the stamp the same way; a pinned row keeps its painted pin button beside the stamp at rest",
+      Boolean(v021Focus)
+        && JSON.stringify(v021Focus.shownButtons) === JSON.stringify([`later-${v021Pinned.id}`, `pin-${v021Pinned.id}`, `reveal-${v021Pinned.id}`, `remove-${v021Pinned.id}`])
+        && Boolean(v021Blur),
+      JSON.stringify({ focus: v021Focus, blur: v021Blur })
+    );
+  }
+
+  async function runV016ToolbarTests() {
+  await resetHubFixture(cdp, control.sessionId);
+  hub = await openHub(cdp, control, extensionId);
+  const v016ToolbarState = await waitFor(() =>
+    evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const actions = document.querySelector('.tabstrip-actions');
+        const buttons = [...(actions?.querySelectorAll(':scope > button') ?? [])];
+        const close = document.querySelector('[data-testid="tabstrip-close-duplicates"]');
+        if (!actions || buttons.length !== 4 || !close?.disabled) return null;
+        return {
+          order: [...actions.children].map((child) => child.dataset.testid || (child.classList.contains('tabstrip-scope') ? '.tabstrip-scope' : child.tagName)),
+          buttons: buttons.map((button) => ({
+            text: button.textContent.trim(),
+            title: button.title.trim(),
+            ariaLabel: (button.getAttribute('aria-label') ?? '').trim(),
+            svgCount: button.querySelectorAll(':scope > svg').length
+          })),
+          futureSlot: Boolean(document.querySelector('.tabstrip-future-slot')),
+          closeDisabled: close.disabled
+        };
+      })()`,
+      1
+    )
+  );
+  check(
+    "v016-a. tab-strip controls keep collapse, expand, close-duplicates, close-all, scope DOM order",
+    stableStringify(v016ToolbarState?.order) === stableStringify([
+      "tabstrip-collapse",
+      "tabstrip-expand",
+      "tabstrip-close-duplicates",
+      "tabstrip-close-all",
+      ".tabstrip-scope"
+    ]),
+    JSON.stringify(v016ToolbarState)
+  );
+  check(
+    "v016-b. tab-strip action buttons are icon-only with accessible names",
+    v016ToolbarState?.buttons.every((button) =>
+      button.text === "" && button.title.length > 0 && button.ariaLabel.length > 0 && button.svgCount === 1
+    ),
+    JSON.stringify(v016ToolbarState?.buttons)
+  );
+  check("v016-c. obsolete future slot is absent", v016ToolbarState?.futureSlot === false, JSON.stringify(v016ToolbarState));
+  check("v016-f. close-duplicates is disabled with zero candidates", v016ToolbarState?.closeDisabled === true, JSON.stringify(v016ToolbarState));
+
+  await resetHubFixture(cdp, control.sessionId);
+  const v016DuplicateAt = Date.now();
+  const v016DuplicateUrl = `${tabFixtureOrigin}/v016-duplicate-${v016DuplicateAt}.html`;
+  const v016PinnedDuplicateUrl = `${tabFixtureOrigin}/v016-pinned-duplicate-${v016DuplicateAt}.html`;
+  const v016OlderTab = await openTab(cdp, control.sessionId, v016DuplicateUrl);
+  const v016NewerTab = await openTab(cdp, control.sessionId, v016DuplicateUrl);
+  const v016PinnedTab = await openTab(cdp, control.sessionId, v016PinnedDuplicateUrl);
+  const v016PinnedPeer = await openTab(cdp, control.sessionId, v016PinnedDuplicateUrl);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016PinnedTab}, { pinned: true })`, 1);
+  const v016DuplicateTabs = [v016OlderTab, v016NewerTab, v016PinnedTab, v016PinnedPeer];
+  const v016TabsLoaded = await waitFor(() => evalIn(
+    cdp,
+    control.sessionId,
+    `Promise.all(${JSON.stringify(v016DuplicateTabs)}.map((id) => chrome.tabs.get(id)))
+      .then((tabs) => tabs.every((tab) => tab.status === "complete" && !tab.pendingUrl))`,
+    1
+  ));
+  hub = await openHub(cdp, control, extensionId);
+  await setTabstripScope(cdp, hub.sessionId, "all");
+  const v016HubTabId = await evalIn(cdp, hub.sessionId, "chrome.tabs.getCurrent().then((tab) => tab.id)", 1);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016OlderTab}, { active: true })`, 1);
+  await sleep(80);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016NewerTab}, { active: true })`, 1);
+  await sleep(80);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016HubTabId}, { active: true })`, 1);
+  const v016AccessOrder = await evalIn(
+    cdp,
+    control.sessionId,
+    `Promise.all([${v016OlderTab}, ${v016NewerTab}].map((id) => chrome.tabs.get(id))).then((tabs) => tabs.map((tab) => ({ id: tab.id, lastAccessed: tab.lastAccessed })))`,
+    1
+  );
+  const v016ExpectedKeep = [...v016AccessOrder].sort(
+    (left, right) => (right.lastAccessed ?? Number.NEGATIVE_INFINITY) - (left.lastAccessed ?? Number.NEGATIVE_INFINITY) || left.id - right.id
+  )[0].id;
+  const v016CloseReady = await waitFor(() =>
+    evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-duplicates"]')?.disabled === false`, 1)
+  );
+  await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-duplicates"]')?.click()`, 1);
+  const v016DuplicateClosed = await waitFor(() =>
+    evalIn(
+      cdp,
+      control.sessionId,
+      `(async () => {
+        const ids = ${JSON.stringify([v016OlderTab, v016NewerTab])};
+        const present = [];
+        for (const id of ids) {
+          if (await chrome.tabs.get(id).then(() => true).catch(() => false)) present.push(id);
+        }
+        const pinned = await chrome.tabs.get(${v016PinnedTab}).then((tab) => tab.pinned).catch(() => false);
+        const pinnedPeerGone = await chrome.tabs.get(${v016PinnedPeer}).then(() => false).catch(() => true);
+        const hubPresent = await chrome.tabs.get(${v016HubTabId}).then(() => true).catch(() => false);
+        const undo = (await chrome.storage.local.get('undo:lastClosed'))['undo:lastClosed'];
+        return present.length === 1 && pinned && pinnedPeerGone && hubPresent && undo?.label === 'かぶり閉じる'
+          ? { present, pinned, pinnedPeerGone, hubPresent, undo }
+          : null;
+      })()`,
+      1
+    )
+  );
+  check(
+    "v016-d. close-duplicates keeps the most recent tab and preserves the hub and pinned tabs",
+    Boolean(v016TabsLoaded && v016CloseReady) &&
+      stableStringify(v016DuplicateClosed?.present) === stableStringify([v016ExpectedKeep]) &&
+      v016DuplicateClosed?.pinned && v016DuplicateClosed.pinnedPeerGone && v016DuplicateClosed.hubPresent &&
+      v016DuplicateClosed.undo?.urls?.length === 2,
+    `loaded=${Boolean(v016TabsLoaded)} access=${JSON.stringify(v016AccessOrder)} expectedKeep=${v016ExpectedKeep} result=${JSON.stringify(v016DuplicateClosed)}`
+  );
+
+  await resetHubFixture(cdp, control.sessionId);
+  const v016ScopeAt = Date.now();
+  const v016ScopedPdfUrl = `${tabFixtureOrigin}/v016-scope-${v016ScopeAt}.pdf`;
+  const v016HtmlTabs = [
+    await openTab(cdp, control.sessionId, FILE_HTML),
+    await openTab(cdp, control.sessionId, FILE_HTML)
+  ];
+  const v016PdfTabs = [
+    await openTab(cdp, control.sessionId, v016ScopedPdfUrl),
+    await openTab(cdp, control.sessionId, v016ScopedPdfUrl)
+  ];
+  hub = await openHub(cdp, control, extensionId);
+  await setTabstripScope(cdp, hub.sessionId, "pdf");
+  const v016ScopeHubTabId = await evalIn(cdp, hub.sessionId, "chrome.tabs.getCurrent().then((tab) => tab.id)", 1);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016PdfTabs[0]}, { active: true })`, 1);
+  await sleep(80);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016PdfTabs[1]}, { active: true })`, 1);
+  await sleep(80);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.update(${v016ScopeHubTabId}, { active: true })`, 1);
+  const v016PdfAccessOrder = await evalIn(
+    cdp,
+    control.sessionId,
+    `Promise.all(${JSON.stringify(v016PdfTabs)}.map((id) => chrome.tabs.get(id))).then((tabs) => tabs.map((tab) => ({ id: tab.id, lastAccessed: tab.lastAccessed })))`,
+    1
+  );
+  const v016ExpectedPdfKeep = [...v016PdfAccessOrder].sort(
+    (left, right) => (right.lastAccessed ?? Number.NEGATIVE_INFINITY) - (left.lastAccessed ?? Number.NEGATIVE_INFINITY) || left.id - right.id
+  )[0].id;
+  const v016PdfReady = await waitFor(() =>
+    evalIn(
+      cdp,
+      hub.sessionId,
+      `document.querySelector('[data-testid="tabstrip-scope"]')?.value === 'pdf' && document.querySelector('[data-testid="tabstrip-close-duplicates"]')?.disabled === false`,
+      1
+    )
+  );
+  await evalIn(cdp, hub.sessionId, `document.querySelector('[data-testid="tabstrip-close-duplicates"]')?.click()`, 1);
+  const v016ScopedClose = await waitFor(() =>
+    evalIn(
+      cdp,
+      control.sessionId,
+      `(async () => {
+        const pdf = [];
+        for (const id of ${JSON.stringify(v016PdfTabs)}) {
+          if (await chrome.tabs.get(id).then(() => true).catch(() => false)) pdf.push(id);
+        }
+        const html = [];
+        for (const id of ${JSON.stringify(v016HtmlTabs)}) {
+          if (await chrome.tabs.get(id).then(() => true).catch(() => false)) html.push(id);
+        }
+        return pdf.length === 1 ? { pdf, html } : null;
+      })()`,
+      1
+    )
+  );
+  const v016ExpectedToast = S.tabstrip.closedDuplicatesToast(S.kind.pdf, 1);
+  const v016PostCloseUi = await waitFor(() =>
+    evalIn(
+      cdp,
+      hub.sessionId,
+      `(() => {
+        const close = document.querySelector('[data-testid="tabstrip-close-duplicates"]');
+        const toast = document.querySelector('.toast > span')?.textContent;
+        return close?.disabled && toast ? { disabled: close.disabled, toast } : null;
+      })()`,
+      1
+    )
+  );
+  check(
+    "v016-e. PDF scope closes only the PDF duplicate",
+    Boolean(v016PdfReady) &&
+      stableStringify(v016ScopedClose?.pdf) === stableStringify([v016ExpectedPdfKeep]) &&
+      stableStringify(v016ScopedClose?.html) === stableStringify(v016HtmlTabs),
+    `access=${JSON.stringify(v016PdfAccessOrder)} expectedKeep=${v016ExpectedPdfKeep} result=${JSON.stringify(v016ScopedClose)}`
+  );
+  check(
+    "v016-f. close-duplicates disables after the scoped candidates are gone",
+    v016PostCloseUi?.disabled === true,
+    JSON.stringify(v016PostCloseUi)
+  );
+  const v016AllowedToasts = [v016ExpectedToast];
+  for (let n = 1; n <= 9; n += 1) v016AllowedToasts.push(`${v016ExpectedToast} / ${S.tabstrip.closedBlankHubs(n)}`);
+  check(
+    "v016-g. duplicate-close toast uses the scoped success wording",
+    v016AllowedToasts.includes(v016PostCloseUi?.toast),
+    `expected=${JSON.stringify(v016ExpectedToast)} actual=${JSON.stringify(v016PostCloseUi?.toast)}`
+  );
+  }
+
   await resetHubFixture(cdp, control.sessionId);
   const densityAt = Date.now();
   const densityEntries = Array.from({ length: 140 }, (_, index) =>
@@ -2608,7 +4975,10 @@ try {
     `${JSON.stringify(densityState)} baselineMs=${V013_DENSE_RENDER_BASELINE_MS} limitMs=${(V013_DENSE_RENDER_BASELINE_MS * 1.1).toFixed(1)}`
   );
 
-  const perfInitialFetches = await evalIn(cdp, hub.sessionId, "globalThis.__hubIndexFetches.length", 1);
+  const perfInitialFetches = await waitFor(() => evalIn(cdp, hub.sessionId, `(
+    document.querySelector('[data-testid="band-count-hub-index"]')?.textContent === '4000'
+      ? globalThis.__hubIndexFetches.length : null
+  )`, 1));
   await setSearchQuery(cdp, hub.sessionId, "perfcommon");
   const hubIndexPerfState = await waitFor(() =>
     evalIn(
@@ -2618,24 +4988,41 @@ try {
         const band = document.querySelector('[data-testid="band-hub-index"]');
         const rows = band?.querySelectorAll('[data-hub-index-id]').length;
         const total = Number(document.querySelector('[data-testid="band-count-hub-index"]')?.textContent);
-        const more = document.querySelector('[data-testid="hub-index-more"]')?.textContent;
+        const more = document.querySelector('[data-testid="hub-index-show-more"]')?.textContent;
         const fetches = globalThis.__hubIndexFetches.length;
-        return rows === 40 && total === 4000 ? { rows, total, more, fetches } : null;
+        return rows === 100 && total === 4000 ? { rows, total, more, fetches } : null;
       })()`,
       1
     ),
     30000
   );
   check(
-    "q2. 4000-row hub fixture adds no initial read or v0.14 render regression",
-    perfInitialFetches === 0 &&
-      hubIndexPerfState?.rows === 40 &&
+    "q2. browsing and searching 4000 hub rows use one read and show 100 rows",
+    perfInitialFetches === 1 &&
+      hubIndexPerfState?.rows === 100 &&
       hubIndexPerfState.total === 4000 &&
-      hubIndexPerfState.more === S.hubIndex.more(3960) &&
+      hubIndexPerfState.more === S.hubIndex.showMore(3900) &&
       hubIndexPerfState.fetches === 1 &&
       densityState?.renderMs < V014_HUB_INDEX_RENDER_BASELINE_MS * 1.1,
     `render=${densityState?.renderMs} baselineMs=${V014_HUB_INDEX_RENDER_BASELINE_MS} limitMs=${(V014_HUB_INDEX_RENDER_BASELINE_MS * 1.1).toFixed(1)} initialFetches=${perfInitialFetches} search=${JSON.stringify(hubIndexPerfState)}`
   );
+
+  await runV016ToolbarTests();
+  await runV018LocalSearchTests();
+  await runV019CloseAllTests();
+  await runV020HoverPathFaviconTests();
+  await runV021RecentMetaTests();
+
+  const singleVisitUrl = pathToFileURL(SINGLE_VISIT_PATH).href;
+  const singleVisitTab = await openTab(cdp, control.sessionId, singleVisitUrl);
+  const singleVisit = await waitForEntry(cdp, control.sessionId, singleVisitUrl, (entry) => entry.visitCount === 1);
+  await evalIn(cdp, control.sessionId, `chrome.tabs.remove(${singleVisitTab})`);
+  const singleVisitSelector = `[data-testid="row-recent-${singleVisit?.entry.id}"] .row-meta`;
+  const singleVisitRecent = await waitFor(() => evalIn(cdp, hub.sessionId,
+    `document.querySelector(${JSON.stringify(singleVisitSelector)})?.textContent ?? null`, 1));
+  check("one HTML visit appears in Recent after closing the tab",
+    singleVisit?.entry.kind === "html" && singleVisitRecent?.includes(S.rowMeta.visits(1)),
+    String(singleVisitRecent));
 
   if (openedBookmarkTabs?.length) {
     await evalIn(cdp, control.sessionId, `chrome.tabs.remove(${JSON.stringify(openedBookmarkTabs)}).catch(() => undefined)`);
@@ -2647,6 +5034,8 @@ try {
   check("unhandled E2E error", false, String(error));
 } finally {
   await stopProcessTree(chrome);
+  tabFixtureServer.closeAllConnections();
+  if (tabFixtureServer.listening) await new Promise((resolve) => tabFixtureServer.close(resolve));
 }
 
 process.exit(results.every((result) => result.ok) ? 0 : 1);

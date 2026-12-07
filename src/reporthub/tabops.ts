@@ -1,13 +1,21 @@
-import type { Settings, UndoSnapshot } from "./types";
+import { S } from "../newtab/strings";
+import type { CloseSet, CloseSetItem, Settings, TabSet, UndoSnapshot } from "./types";
+import { FALLBACK_GROUP } from "./types";
 import type { NormalizedFile } from "./url";
-import { isTargetFile, normalizeFileUrl } from "./url";
-import type { HubGroupRegistry, HubKind, OperationResult } from "./tabpolicy";
+import { inferGroup, isTargetFile, normalizeFileUrl } from "./url";
+import type { CloseCandidateTab, HubGroupRegistry, HubKind, OperationResult } from "./tabpolicy";
 import {
   addChanged,
   addFailure,
   addSkip,
+  classifyKind,
+  closeProtectionReason,
   emptyResult,
   hubGroupTitle,
+  ownedGroupIds,
+  planBlankHubClose,
+  planCloseAll,
+  planDuplicateClose,
   planGroupAssignment,
   reconcileRegistry
 } from "./tabpolicy";
@@ -15,22 +23,189 @@ import { loadRegistry, markOrganized, saveRegistry } from "./tabgroups";
 
 /** storage.local key for the やりなおし (undo) snapshot of the last close op. */
 export const UNDO_KEY = "undo:lastClosed";
+export const CLOSESET_PREFIX = "closeset:";
+export const CLOSESET_MAX = 20;
+export const CLOSESET_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const discardKey = (tabId: number) => `tabdiscard:${tabId}`;
 
-const QUICK_EDIT_TIMEOUT_MS = 300;
+function toCandidate(tab: chrome.tabs.Tab): CloseCandidateTab | null {
+  if (tab.id == null || !tab.url) return null;
+  return {
+    id: tab.id,
+    url: tab.url,
+    pendingUrl: tab.pendingUrl,
+    active: tab.active,
+    pinned: tab.pinned,
+    audible: tab.audible,
+    windowId: tab.windowId,
+    groupId: tab.groupId,
+    lastAccessed: tab.lastAccessed,
+    title: tab.title,
+    favIconUrl: tab.favIconUrl
+  };
+}
 
-async function isQuickEditEnabled(tabId: number): Promise<boolean> {
+function hubPageUrl(): string {
+  return chrome.runtime.getURL("src/newtab/index.html");
+}
+
+export function formatCloseSetTime(at: number): string {
+  const date = new Date(at);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function closeAllSetName(at: number): string {
+  return S.closeSet.name(formatCloseSetTime(at));
+}
+
+function closeSetItemFromTab(tab: CloseCandidateTab, settings: Settings): CloseSetItem | null {
+  const kind = classifyKind(tab.url);
+  if (!kind) return null;
+  const file = kind === "web" ? null : normalizeFileUrl(tab.url);
+  let group = FALLBACK_GROUP;
+  if (file) group = inferGroup(file.path, settings.groupRules);
+  else {
+    try {
+      group = new URL(tab.url).hostname || FALLBACK_GROUP;
+    } catch {
+      group = FALLBACK_GROUP;
+    }
+  }
+  return {
+    url: tab.url,
+    title: tab.title || tab.url,
+    kind,
+    group,
+    ...(tab.favIconUrl ? { favIconUrl: tab.favIconUrl } : {})
+  };
+}
+
+export function isCloseSetStorageKey(key: string): boolean {
+  return key.startsWith(CLOSESET_PREFIX);
+}
+
+export function remainingCloseSetItems(set: CloseSet): CloseSetItem[] {
+  const reopened = new Set(set.reopenedUrls);
+  return set.items.filter((item) => !reopened.has(item.url));
+}
+
+export async function listCloseSets(): Promise<CloseSet[]> {
+  const all = await chrome.storage.local.get(null);
+  return Object.entries(all)
+    .filter(([key]) => isCloseSetStorageKey(key))
+    .map(([, value]) => value as CloseSet)
+    .sort((left, right) => right.at - left.at);
+}
+
+export async function getCloseSet(id: string): Promise<CloseSet | null> {
+  const key = CLOSESET_PREFIX + id;
+  const got = await chrome.storage.local.get(key);
+  return (got[key] as CloseSet | undefined) ?? null;
+}
+
+export async function putCloseSet(set: CloseSet): Promise<void> {
+  await chrome.storage.local.set({ [CLOSESET_PREFIX + set.id]: set });
+}
+
+export async function removeCloseSet(id: string): Promise<void> {
+  await chrome.storage.local.remove([CLOSESET_PREFIX + id, `tabset:${id}`]);
+}
+
+export async function pruneCloseSets(now = Date.now()): Promise<void> {
+  const sets = await listCloseSets();
+  const keepIds = new Set(
+    sets.filter((set) => now - set.at <= CLOSESET_TTL_MS).slice(0, CLOSESET_MAX).map((set) => set.id)
+  );
+  for (const set of sets) {
+    if (!keepIds.has(set.id)) await removeCloseSet(set.id);
+  }
+}
+
+export async function markCloseSetUrlsReopened(id: string, urls: string[]): Promise<CloseSet | null> {
+  const set = await getCloseSet(id);
+  if (!set) return null;
+  const reopened = new Set([...set.reopenedUrls, ...urls]);
+  const next: CloseSet = { ...set, reopenedUrls: set.items.filter((item) => reopened.has(item.url)).map((item) => item.url) };
+  if (!remainingCloseSetItems(next).length) {
+    await removeCloseSet(id);
+    return null;
+  }
+  await putCloseSet(next);
+  return next;
+}
+
+async function persistCloseSet(set: CloseSet): Promise<void> {
+  await putCloseSet(set);
+  await pruneCloseSets(set.at);
+  const tabSet: TabSet = {
+    id: set.id,
+    name: set.name,
+    urls: set.items.map((item) => item.url),
+    paths: set.items.map((item) => item.url),
+    createdAt: set.at
+  };
+  const { putTabSet } = await import("./repo");
+  await putTabSet(tabSet);
+}
+
+export async function closeBlankHubTabs(windowId: number, hubTabId: number): Promise<number> {
+  const tabs = await chrome.tabs.query({ windowId });
+  let ownedIds = new Set<number>();
+  try {
+    const groups = await chrome.tabGroups.query({ windowId });
+    const reconciled = reconcileRegistry(await loadRegistry(windowId), groups);
+    ownedIds = ownedGroupIds(reconciled.registry);
+  } catch {
+    // Empty owned set → every grouped tab is treated as foreign (fail closed).
+  }
+  const toClose = planBlankHubClose(tabs.flatMap((tab) => {
+    const candidate = toCandidate(tab);
+    return candidate ? [candidate] : [];
+  }), { hubTabId, hubPageUrl: hubPageUrl(), ownedGroupIds: ownedIds });
+  if (!toClose.length) return 0;
+  try {
+    await chrome.tabs.remove(toClose.map((tab) => tab.id));
+    return toClose.length;
+  } catch {
+    let closed = 0;
+    for (const tab of toClose) {
+      try {
+        await chrome.tabs.remove(tab.id);
+        closed += 1;
+      } catch {
+        // Tab may already be gone.
+      }
+    }
+    return closed;
+  }
+}
+
+export const QUICK_EDIT_TIMEOUT_MS = 300;
+
+export type EditingProbe = "yes" | "no" | "unknown";
+
+/** Fail-closed for destructive ops: a timeout is "unknown" (protected), not "no". */
+export async function probeEditingState(tabId: number): Promise<EditingProbe> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const response = await Promise.race([
+    const outcome = await Promise.race([
       chrome.tabs
         .sendMessage(tabId, { type: "quick-edit:status" })
-        .catch(() => ({ editing: false })),
-      new Promise<{ editing: false }>((resolve) => {
-        timer = setTimeout(() => resolve({ editing: false }), QUICK_EDIT_TIMEOUT_MS);
+        .then((response: { editing?: boolean } | undefined) => ({ tag: "reply" as const, response }))
+        .catch(() => ({ tag: "reject" as const })),
+      new Promise<{ tag: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ tag: "timeout" }), QUICK_EDIT_TIMEOUT_MS);
       })
     ]);
-    return response?.editing === true;
+    if (outcome.tag === "timeout") return "unknown";
+    if (outcome.tag === "reject") return "no";
+    if (outcome.response?.editing === true) return "yes";
+    if (outcome.response?.editing === false) return "no";
+    return "unknown";
+  } catch {
+    return "unknown";
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -49,7 +224,7 @@ async function discardTarget(
   try {
     let tab = await chrome.tabs.get(tabId);
     if (hasDiscardGuard(tab) || !isStillEligible(tab)) return false;
-    if (await isQuickEditEnabled(tabId)) return false;
+    if ((await probeEditingState(tabId)) !== "no") return false;
     // The user can activate/pin the tab, or audio can start, during the content-script probe.
     tab = await chrome.tabs.get(tabId);
     if (hasDiscardGuard(tab) || !isStillEligible(tab)) return false;
@@ -277,6 +452,288 @@ export async function expandHubTabs(
   return result;
 }
 
+/** Close duplicate supported tabs in the hub's window while preserving protected tabs. */
+export async function closeDuplicateHubTabs(
+  _settings: Settings,
+  windowId: number,
+  hubTabId: number,
+  kindScope: HubKind | "all" = "all"
+): Promise<OperationResult> {
+  const result = emptyResult();
+  const tabsBeforeProbe = await chrome.tabs.query({ windowId });
+  const probeCandidates: CloseCandidateTab[] = tabsBeforeProbe.flatMap((tab) =>
+    tab.id == null || !tab.url
+      ? []
+      : [{
+          id: tab.id,
+          url: tab.url,
+          pendingUrl: tab.pendingUrl,
+          active: tab.active,
+          pinned: tab.pinned,
+          audible: tab.audible,
+          windowId: tab.windowId,
+          groupId: tab.groupId,
+          lastAccessed: tab.lastAccessed
+        }]
+  );
+  const editingByTabId = new Map<number, "yes" | "no" | "unknown">(
+    await Promise.all(probeCandidates.map(async (tab) => [
+      tab.id,
+      await probeEditingState(tab.id)
+    ] as const))
+  );
+  const [tabsAfterProbe, groupsAfterProbe] = await Promise.all([
+    chrome.tabs.query({ windowId }),
+    chrome.tabGroups.query({ windowId })
+  ]);
+  const reconciledAfterProbe = reconcileRegistry(await loadRegistry(windowId), groupsAfterProbe);
+  if (reconciledAfterProbe.dropped.length) await saveRegistry(windowId, reconciledAfterProbe.registry);
+  const candidates: CloseCandidateTab[] = tabsAfterProbe.flatMap((tab) =>
+    tab.id == null || !tab.url
+      ? []
+      : [{
+          id: tab.id,
+          url: tab.url,
+          pendingUrl: tab.pendingUrl,
+          active: tab.active,
+          pinned: tab.pinned,
+          audible: tab.audible,
+          windowId: tab.windowId,
+          groupId: tab.groupId,
+          lastAccessed: tab.lastAccessed
+        }]
+  );
+  const managedGroupIds = ownedGroupIds(reconciledAfterProbe.registry);
+  const plan = planDuplicateClose(candidates, {
+    hubTabId,
+    ownedGroupIds: managedGroupIds,
+    editingByTabId,
+    kindScope
+  });
+  const protectedById = new Map<number, string>();
+  const closeById = new Map<number, CloseCandidateTab>();
+  for (const group of plan) {
+    for (const { tab, reason } of group.protectedTabs) protectedById.set(tab.id, reason);
+    for (const tab of group.close) closeById.set(tab.id, tab);
+  }
+  for (const reason of protectedById.values()) addSkip(result, reason);
+  if (!closeById.size) return result;
+
+  const previousUndo = await getUndoSnapshot();
+  await saveUndoSnapshot([...closeById.values()].map((tab) => tab.url), "かぶり閉じる");
+  const closedUrls: string[] = [];
+  for (const tab of closeById.values()) {
+    try {
+      const editing = await probeEditingState(tab.id);
+      const currentGroups = await chrome.tabGroups.query({ windowId });
+      const currentReconciled = reconcileRegistry(await loadRegistry(windowId), currentGroups);
+      if (currentReconciled.dropped.length) await saveRegistry(windowId, currentReconciled.registry);
+      const currentManagedGroupIds = ownedGroupIds(currentReconciled.registry);
+      const currentTabs = await chrome.tabs.query({});
+      const currentCandidates: CloseCandidateTab[] = currentTabs.flatMap((candidate) =>
+        candidate.id == null || !candidate.url || candidate.windowId !== windowId
+          ? []
+          : [{
+              id: candidate.id,
+              url: candidate.url,
+              pendingUrl: candidate.pendingUrl,
+              active: candidate.active,
+              pinned: candidate.pinned,
+              audible: candidate.audible,
+              windowId: candidate.windowId,
+              groupId: candidate.groupId,
+              lastAccessed: candidate.lastAccessed
+            }]
+      );
+      const currentTab = currentTabs.find((candidate) => candidate.id === tab.id);
+      if (!currentTab) {
+        addSkip(result, "tab-gone");
+        continue;
+      }
+      if (currentTab.windowId !== windowId) {
+        addSkip(result, "window-changed");
+        continue;
+      }
+      const currentCandidate = currentCandidates.find((candidate) => candidate.id === tab.id);
+      if (!currentCandidate || currentCandidate.url !== tab.url) {
+        addSkip(result, "url-changed");
+        continue;
+      }
+      const protection = closeProtectionReason(currentCandidate, {
+        hubTabId,
+        ownedGroupIds: currentManagedGroupIds,
+        editing
+      });
+      if (protection) {
+        addSkip(result, protection);
+        continue;
+      }
+      const currentEditingByTabId = new Map(editingByTabId);
+      currentEditingByTabId.set(tab.id, editing);
+      const currentCloseIds = new Set(
+        planDuplicateClose(currentCandidates, {
+          hubTabId,
+          ownedGroupIds: currentManagedGroupIds,
+          editingByTabId: currentEditingByTabId,
+          kindScope
+        }).flatMap((group) => group.close.map((candidate) => candidate.id))
+      );
+      if (!currentCloseIds.has(tab.id)) {
+        addSkip(result, "no-longer-duplicate");
+        continue;
+      }
+      await chrome.tabs.remove(tab.id);
+      addChanged(result);
+      closedUrls.push(currentCandidate.url);
+    } catch (error) {
+      addFailure(result, tab.id, String(error));
+    }
+  }
+  if (closedUrls.length !== closeById.size) {
+    try {
+      if (closedUrls.length) await saveUndoSnapshot(closedUrls, "かぶり閉じる");
+      else if (previousUndo) await chrome.storage.local.set({ [UNDO_KEY]: previousUndo });
+      else await chrome.storage.local.remove(UNDO_KEY);
+    } catch (error) {
+      addFailure(result, -1, `undo-correction-failed: ${String(error)}`);
+    }
+  }
+  result.blankClosed = await closeBlankHubTabs(windowId, hubTabId);
+  return result;
+}
+
+/** Close every unprotected in-scope tab, snapshot them, then sweep leftover hub pages. */
+export async function closeAllHubTabs(
+  settings: Settings,
+  windowId: number,
+  hubTabId: number,
+  kindScope: HubKind | "all" = "all"
+): Promise<OperationResult> {
+  const result = emptyResult();
+  const tabsBeforeProbe = await chrome.tabs.query({ windowId });
+  const probeCandidates = tabsBeforeProbe.flatMap((tab) => {
+    const candidate = toCandidate(tab);
+    return candidate ? [candidate] : [];
+  });
+  const editingByTabId = new Map<number, "yes" | "no" | "unknown">(
+    await Promise.all(probeCandidates.map(async (tab) => [
+      tab.id,
+      await probeEditingState(tab.id)
+    ] as const))
+  );
+  const [tabsAfterProbe, groupsAfterProbe] = await Promise.all([
+    chrome.tabs.query({ windowId }),
+    chrome.tabGroups.query({ windowId })
+  ]);
+  const reconciledAfterProbe = reconcileRegistry(await loadRegistry(windowId), groupsAfterProbe);
+  if (reconciledAfterProbe.dropped.length) await saveRegistry(windowId, reconciledAfterProbe.registry);
+  const candidates = tabsAfterProbe.flatMap((tab) => {
+    const candidate = toCandidate(tab);
+    return candidate ? [candidate] : [];
+  });
+  const managedGroupIds = ownedGroupIds(reconciledAfterProbe.registry);
+  const plan = planCloseAll(candidates, {
+    hubTabId,
+    ownedGroupIds: managedGroupIds,
+    editingByTabId,
+    kindScope
+  });
+  for (const { reason } of plan.protectedTabs) addSkip(result, reason);
+  if (!plan.close.length) {
+    result.blankClosed = await closeBlankHubTabs(windowId, hubTabId);
+    return result;
+  }
+
+  const previousUndo = await getUndoSnapshot();
+  const at = Date.now();
+  const items = plan.close.flatMap((tab) => {
+    const item = closeSetItemFromTab(tab, settings);
+    return item ? [item] : [];
+  });
+  const closeSet: CloseSet = {
+    id: crypto.randomUUID().slice(0, 8),
+    at,
+    kind: kindScope,
+    name: closeAllSetName(at),
+    items,
+    reopenedUrls: []
+  };
+  await saveUndoSnapshot(plan.close.map((tab) => tab.url), "全閉じ");
+  if (items.length) {
+    try {
+      await persistCloseSet(closeSet);
+      result.closeSetId = closeSet.id;
+    } catch {
+      addFailure(result, -1, "closeset-persist-failed");
+      try {
+        if (previousUndo) await chrome.storage.local.set({ [UNDO_KEY]: previousUndo });
+        else await chrome.storage.local.remove(UNDO_KEY);
+      } catch (error) {
+        addFailure(result, -1, `undo-restore-failed: ${String(error)}`);
+      }
+      return result;
+    }
+  }
+
+  const closedUrls: string[] = [];
+  for (const tab of plan.close) {
+    try {
+      const editing = await probeEditingState(tab.id);
+      const currentGroups = await chrome.tabGroups.query({ windowId });
+      const currentReconciled = reconcileRegistry(await loadRegistry(windowId), currentGroups);
+      if (currentReconciled.dropped.length) await saveRegistry(windowId, currentReconciled.registry);
+      const currentManagedGroupIds = ownedGroupIds(currentReconciled.registry);
+      const currentTabs = await chrome.tabs.query({});
+      const currentCandidate = currentTabs.flatMap((candidate) => {
+        const mapped = toCandidate(candidate);
+        return mapped && mapped.windowId === windowId ? [mapped] : [];
+      }).find((candidate) => candidate.id === tab.id);
+      if (!currentCandidate) {
+        addSkip(result, "tab-gone");
+        continue;
+      }
+      if (currentCandidate.url !== tab.url) {
+        addSkip(result, "url-changed");
+        continue;
+      }
+      const protection = closeProtectionReason(currentCandidate, {
+        hubTabId,
+        ownedGroupIds: currentManagedGroupIds,
+        editing
+      });
+      if (protection) {
+        addSkip(result, protection);
+        continue;
+      }
+      await chrome.tabs.remove(tab.id);
+      addChanged(result);
+      closedUrls.push(currentCandidate.url);
+    } catch (error) {
+      addFailure(result, tab.id, String(error));
+    }
+  }
+  if (closedUrls.length !== plan.close.length) {
+    try {
+      if (closedUrls.length) await saveUndoSnapshot(closedUrls, "全閉じ");
+      else if (previousUndo) await chrome.storage.local.set({ [UNDO_KEY]: previousUndo });
+      else await chrome.storage.local.remove(UNDO_KEY);
+      if (result.closeSetId && closedUrls.length !== items.length) {
+        const kept = items.filter((item) => closedUrls.includes(item.url));
+        if (!kept.length) {
+          await removeCloseSet(result.closeSetId);
+          result.closeSetId = undefined;
+        } else {
+          await persistCloseSet({ ...closeSet, items: kept });
+        }
+      }
+    } catch (error) {
+      addFailure(result, -1, `undo-correction-failed: ${String(error)}`);
+    }
+  }
+  result.blankClosed = await closeBlankHubTabs(windowId, hubTabId);
+  return result;
+}
+
 /** Collapse a group only when the active tab is outside it. */
 async function collapseGroup(groupId: number, windowId: number): Promise<string | null> {
   const activeTabs = await chrome.tabs.query({ windowId, active: true });
@@ -410,16 +867,32 @@ export async function saveCurrentTabSet(name: string, settings: Settings) {
   return set;
 }
 
+/** File URLs that are not already open, plus every http(s) URL. */
+export function tabSetUrlsToOpen(urls: readonly string[], openFileKeys: ReadonlySet<string>): string[] {
+  const toOpen: string[] = [];
+  for (const url of urls) {
+    const file = normalizeFileUrl(url);
+    if (file) {
+      if (!openFileKeys.has(file.key)) toOpen.push(url);
+      continue;
+    }
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") toOpen.push(url);
+    } catch {
+      // Unsupported scheme (chrome:, blob:, …) stays closed.
+    }
+  }
+  return toOpen;
+}
+
 /** Open a saved set: skips already-open files, then gathers everything into the group. */
 export async function openTabSet(id: string, settings: Settings): Promise<number> {
   const { getTabSet } = await import("./repo");
   const set = await getTabSet(id);
   if (!set) return 0;
   const open = new Set((await listReportTabs(settings, true)).map((t) => t.norm.key));
-  const toOpen = set.urls.filter((u) => {
-    const norm = normalizeFileUrl(u);
-    return norm && !open.has(norm.key);
-  });
+  const toOpen = tabSetUrlsToOpen(set.urls, open);
   if (toOpen.length) await openEntries(toOpen, settings);
   else await organizeTabs(settings);
   return set.urls.length;

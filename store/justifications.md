@@ -33,7 +33,9 @@ Three things this override deliberately does NOT do:
    replacing the new tab page does not take away access the user already had.
 3. **It shows no ads, no sponsored links, and no remote content.** The page is
    rendered entirely from data in `chrome.storage.local`. It makes no request to
-   any server operated by the developer or by a third party.
+   any server operated by the developer or by a third party. (Optional tag
+   edits go only to a server the user runs on their own computer, at the
+   loopback address `127.0.0.1`.)
 
 ---
 
@@ -48,7 +50,11 @@ work on.
 
 The extension acts only on documents the user explicitly opens or explicitly
 chooses to edit. It does not read, collect, or transmit page content from sites
-the user is merely browsing, and it sends nothing to any server.
+the user is merely browsing, and it sends nothing to any remote server. Apart
+from fetching the documents the user opened, the only request it originates is
+an optional one to the loopback address `http://127.0.0.1:8993` on the user's
+own computer, to save tag edits when the user runs a companion catalog server
+there. Loopback traffic never leaves the device.
 
 The content script is already narrowed beyond `<all_urls>`: it is injected only
 into `file:///*`, `*://*/*.html*` and `*://*/*.htm*`.
@@ -61,6 +67,16 @@ Stores the catalog of HTML documents the user has opened (URL, title, a short
 excerpt for the preview), their grouping rules, display settings, and saved tab
 sets. Written to `chrome.storage.local` on the user's device only. Nothing is
 synced or transmitted.
+
+## `unlimitedStorage`
+
+The catalog keeps up to 10,000 entries (URL, title, short excerpt, visit
+counts), plus the new-tab index built from them and an optional local document
+index. On heavy use this outgrows the default 10 MB `chrome.storage.local`
+quota; once the quota is full, newly opened documents can no longer be recorded.
+This permission only lifts that size limit. The data is the same data described
+under `storage`, it stays on the user's device, and removing the extension
+deletes it.
 
 ## `activeTab`
 
@@ -127,6 +143,14 @@ new tab page does not remove shortcut access they previously had. Read-only via
 ## `favicon`
 
 Displays each catalogued document's own icon in the catalog list.
+
+## `nativeMessaging`
+
+Communicates with a local native messaging host that the user registers
+separately. The host queries the Everything index to search for local files and
+opens the selected file's location in Explorer. The host is not bundled with
+the extension and returns only paths within the allowed folders configured on
+the user's PC.
 
 ---
 

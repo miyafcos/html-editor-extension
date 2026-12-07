@@ -18,6 +18,9 @@ import {
 } from "../reporthub/repo";
 import {
   collapseHubTabs,
+  closeAllHubTabs,
+  closeBlankHubTabs,
+  closeDuplicateHubTabs,
   closeDuplicateTabs,
   closeReportTabs,
   discardIdleReportTabs,
@@ -55,7 +58,10 @@ const RH_TYPES = new Set<ReportHubMsg["type"]>([
   "open-tabset",
   "run-backfill",
   "collapse-hub-tabs",
-  "expand-hub-tabs"
+  "expand-hub-tabs",
+  "close-duplicate-hub-tabs",
+  "close-all-hub-tabs",
+  "close-blank-hub-tabs"
 ]);
 
 const visitKey = (tabId: number) => `tabvisit:${tabId}`;
@@ -231,6 +237,41 @@ export function initReportHub(): void {
                 throw new Error("Invalid hub tab strip request");
               }
               sendResponse(await queueTabstripOperation(msg.windowId, () => expandHubTabs(msg.windowId, msg.kindScope)));
+              break;
+            }
+            case "close-duplicate-hub-tabs": {
+              if (!Number.isInteger(msg.windowId) || !Number.isInteger(msg.hubTabId) || !isHubKindScope(msg.kindScope)) {
+                throw new Error("Invalid hub tab strip request");
+              }
+              sendResponse(
+                await queueTabstripOperation(msg.windowId, () =>
+                  closeDuplicateHubTabs(settings, msg.windowId, msg.hubTabId, msg.kindScope)
+                )
+              );
+              break;
+            }
+            case "close-all-hub-tabs": {
+              if (!Number.isInteger(msg.windowId) || !Number.isInteger(msg.hubTabId) || !isHubKindScope(msg.kindScope)) {
+                throw new Error("Invalid hub tab strip request");
+              }
+              sendResponse(
+                await queueTabstripOperation(msg.windowId, () =>
+                  closeAllHubTabs(settings, msg.windowId, msg.hubTabId, msg.kindScope)
+                )
+              );
+              break;
+            }
+            case "close-blank-hub-tabs": {
+              if (!Number.isInteger(msg.windowId) || !Number.isInteger(msg.hubTabId)) {
+                throw new Error("Invalid hub tab strip request");
+              }
+              sendResponse(
+                await queueTabstripOperation(msg.windowId, async () => ({
+                  changed: await closeBlankHubTabs(msg.windowId, msg.hubTabId),
+                  skipped: [],
+                  failed: []
+                }))
+              );
               break;
             }
             case "organize-tabs":

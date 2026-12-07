@@ -10,6 +10,8 @@ export interface PreviewShape {
 
 export interface HtmlPreviewData {
   excerpt?: string;
+  headings?: string[];
+  bytes?: number;
   shape?: PreviewShape;
 }
 
@@ -18,21 +20,25 @@ interface CachedHtmlPreview extends HtmlPreviewData {
   lastSeenAt: number;
 }
 
-const CACHE_PREFIX = "excerpt:";
+const CACHE_PREFIX = "excerpt2:";
+const LEGACY_CACHE_PREFIX = "excerpt:";
 const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const CACHE_LIMIT = 300;
 const FETCH_TIMEOUT_MS = 1500;
 const EXCLUDED_SELECTOR = "script, style, nav, header, footer, aside";
 const pendingPreviews = new Map<string, Promise<HtmlPreviewData>>();
 let cacheMutationQueue = Promise.resolve();
+let legacyCacheCleanup: Promise<void> | null = null;
 
 function normalizeText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function shorten(text: string): string {
+function shorten(text: string, limit = 600, addEllipsis = true): string {
   const normalized = normalizeText(text);
-  return normalized.length > 200 ? `${normalized.slice(0, 200)}…` : normalized;
+  return normalized.length > limit
+    ? `${normalized.slice(0, limit)}${addEllipsis ? "…" : ""}`
+    : normalized;
 }
 
 function isExcluded(element: Element): boolean {
@@ -68,15 +74,23 @@ function extractExcerpt(document: Document): string | undefined {
   const afterHeading = firstHeading?.nextElementSibling;
   if (afterHeading?.matches("p")) {
     const text = readableText(afterHeading);
-    if (text.length >= 80) return shorten(text);
+    if (text) return shorten(text);
   }
 
-  const paragraph = firstReadable(document.querySelectorAll("p"), 80);
-  if (paragraph) return shorten(paragraph);
+  const bodyText = document.body ? readableText(document.body) : "";
+  return bodyText ? shorten(bodyText) : undefined;
+}
 
-  const title = document.head?.querySelector("title") ?? null;
-  const titleText = title ? readableText(title) : "";
-  return titleText ? shorten(titleText) : undefined;
+function extractHeadings(document: Document): string[] | undefined {
+  const readableHeadings = (selector: "h1" | "h2") => [...document.querySelectorAll(selector)]
+    .filter((element) => !isExcluded(element))
+    .map((element) => readableText(element))
+    .filter(Boolean);
+  const h2 = readableHeadings("h2");
+  const headings = (h2.length ? h2 : readableHeadings("h1"))
+    .slice(0, 3)
+    .map((heading) => shorten(heading, 24, false));
+  return headings.length ? headings : undefined;
 }
 
 function extractShape(document: Document): PreviewShape | undefined {
@@ -93,21 +107,38 @@ function extractShape(document: Document): PreviewShape | undefined {
   return shape.headings || shape.tables || shape.ok || shape.warn || shape.ng || shape.figures ? shape : undefined;
 }
 
-export function parseHtmlPreview(source: string): HtmlPreviewData {
-  const document = new DOMParser().parseFromString(source, "text/html");
-  return { excerpt: extractExcerpt(document), shape: extractShape(document) };
+export function parseHtmlPreview(
+  source: string,
+  parser: Pick<DOMParser, "parseFromString"> = new DOMParser()
+): HtmlPreviewData {
+  const document = parser.parseFromString(source, "text/html");
+  return {
+    excerpt: extractExcerpt(document),
+    headings: extractHeadings(document),
+    bytes: new TextEncoder().encode(source).byteLength,
+    shape: extractShape(document)
+  };
 }
 
 function isCachedPreview(value: unknown): value is CachedHtmlPreview {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<CachedHtmlPreview>;
   const shape = candidate.shape;
+  const validHeadings = candidate.headings === undefined || (
+    Array.isArray(candidate.headings) &&
+    candidate.headings.length <= 3 &&
+    candidate.headings.every((heading) => typeof heading === "string")
+  );
   const validShape = shape === undefined || (
     typeof shape === "object" &&
     [shape.headings, shape.tables, shape.maxTableRows, shape.ok, shape.warn, shape.ng, shape.figures]
       .every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0)
   );
   return (candidate.excerpt === undefined || typeof candidate.excerpt === "string") &&
+    validHeadings &&
+    (candidate.bytes === undefined || (
+      typeof candidate.bytes === "number" && Number.isFinite(candidate.bytes) && candidate.bytes >= 0
+    )) &&
     validShape &&
     typeof candidate.fetchedAt === "number" &&
     Number.isFinite(candidate.fetchedAt) &&
@@ -158,6 +189,21 @@ function enqueueCacheMutation(task: () => Promise<void>): Promise<void> {
   return operation;
 }
 
+export function initializePreviewCache(): Promise<void> {
+  if (!legacyCacheCleanup) {
+    legacyCacheCleanup = enqueueCacheMutation(async () => {
+      try {
+        const stored = await chrome.storage.local.get(null);
+        const legacyKeys = Object.keys(stored).filter((key) => key.startsWith(LEGACY_CACHE_PREFIX));
+        if (legacyKeys.length) await chrome.storage.local.remove(legacyKeys);
+      } catch {
+        // Legacy cleanup is best-effort and must never break the new-tab page.
+      }
+    });
+  }
+  return legacyCacheCleanup;
+}
+
 function storeAndPruneCache(key: string, record: CachedHtmlPreview): Promise<void> {
   return enqueueCacheMutation(async () => {
     await chrome.storage.local.set({ [key]: record });
@@ -193,10 +239,18 @@ async function fetchWithTimeout(url: string): Promise<string> {
 }
 
 async function loadHtmlPreview(entryId: string, url: string): Promise<HtmlPreviewData> {
+  await initializePreviewCache();
   const key = `${CACHE_PREFIX}${entryId}`;
   const now = Date.now();
   const cached = await readCachedPreview(key, now);
-  if (cached) return { excerpt: cached.excerpt, shape: cached.shape };
+  if (cached) {
+    return {
+      excerpt: cached.excerpt,
+      headings: cached.headings,
+      bytes: cached.bytes,
+      shape: cached.shape
+    };
+  }
 
   try {
     const parsed = parseHtmlPreview(await fetchWithTimeout(url));

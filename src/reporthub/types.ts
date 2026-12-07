@@ -133,6 +133,24 @@ export interface TabSet {
   createdAt: number;
 }
 
+/** Snapshot of tabs closed together. Storage key: "closeset:<id>" */
+export interface CloseSetItem {
+  url: string;
+  title: string;
+  kind: "web" | "html" | "pdf";
+  group: string;
+  favIconUrl?: string;
+}
+
+export interface CloseSet {
+  id: string;
+  at: number;
+  kind: "all" | "web" | "html" | "pdf";
+  name: string;
+  items: CloseSetItem[];
+  reopenedUrls: string[];
+}
+
 export interface ExportFile {
   schemaVersion: 1;
   exportedAt: number;

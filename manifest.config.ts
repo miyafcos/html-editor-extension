@@ -50,7 +50,10 @@ export default defineManifest({
     "alarms",
     "search",
     "bookmarks",
-    "favicon"
+    "favicon",
+    "nativeMessaging",
+    // The ledger (ENTRY_CAP 10,000 records) outgrows the default 10 MB storage.local quota.
+    "unlimitedStorage"
   ],
   host_permissions: ["<all_urls>"],
   web_accessible_resources: [

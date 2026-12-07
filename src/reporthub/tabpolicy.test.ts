@@ -18,6 +18,9 @@ const {
   parseHubGroupTitle,
   planGroupAssignment,
   planDuplicateClose,
+  planCloseAll,
+  planBlankHubClose,
+  isBlankHubUrl,
   reconcileRegistry
 } = policy;
 
@@ -240,4 +243,88 @@ test("group assignment protects non-managed tabs and respects kind scope", () =>
     { tabId: 6, reason: "out-of-scope" },
     { tabId: 8, reason: "out-of-scope" }
   ]);
+});
+
+test("planCloseAll keeps protected tabs and closes the rest of the kind scope", () => {
+  const tabs = [
+    tab(1, "https://x.test/a", { pinned: true }),
+    tab(2, "https://x.test/b"),
+    tab(3, "file:///C:/report.html"),
+    tab(4, "https://x.test/c", { audible: true }),
+    tab(99, "https://x.test/hub")
+  ];
+  const plan = planCloseAll(tabs, context({
+    hubTabId: 99,
+    editingByTabId: new Map(tabs.map((candidate) => [candidate.id, "no" as const]))
+  }));
+  assert.deepEqual(plan.close.map((candidate) => candidate.id), [2, 3]);
+  assert.deepEqual(plan.protectedTabs.map(({ tab: protectedTab, reason }) => [protectedTab.id, reason]), [
+    [1, "pinned"],
+    [4, "audible"],
+    [99, "hub-tab"]
+  ]);
+
+  const pdfOnly = planCloseAll(tabs, context({
+    hubTabId: 99,
+    kindScope: "html",
+    editingByTabId: new Map(tabs.map((candidate) => [candidate.id, "no" as const]))
+  }));
+  assert.deepEqual(pdfOnly.close.map((candidate) => candidate.id), [3]);
+});
+
+test("planBlankHubClose closes other hub pages and leaves the current and pinned hubs", () => {
+  const hubPageUrl = "chrome-extension://abc/src/newtab/index.html";
+  const tabs = [
+    tab(1, hubPageUrl),
+    tab(2, hubPageUrl),
+    tab(3, "chrome://newtab/"),
+    tab(4, hubPageUrl, { pinned: true }),
+    tab(5, "https://x.test/keep")
+  ];
+  const plan = planBlankHubClose(tabs, { hubTabId: 1, hubPageUrl });
+  assert.deepEqual(plan.map((candidate) => candidate.id), [2, 3]);
+  assert.equal(isBlankHubUrl("chrome://newtab/", hubPageUrl), true);
+  assert.equal(isBlankHubUrl(hubPageUrl, hubPageUrl), true);
+  assert.equal(isBlankHubUrl("https://x.test/keep", hubPageUrl), false);
+});
+
+test("planBlankHubClose never selects the active tab (M-1)", () => {
+  const hubPageUrl = "chrome-extension://abc/src/newtab/index.html";
+  const plan = planBlankHubClose(
+    [
+      tab(1, hubPageUrl),
+      tab(2, hubPageUrl, { active: true }),
+      tab(3, "chrome://newtab/")
+    ],
+    { hubTabId: 1, hubPageUrl }
+  );
+  assert.deepEqual(plan.map((candidate) => candidate.id), [3]);
+});
+
+test("planBlankHubClose never selects a tab with pendingUrl (M-1b)", () => {
+  const hubPageUrl = "chrome-extension://abc/src/newtab/index.html";
+  const plan = planBlankHubClose(
+    [
+      tab(1, hubPageUrl),
+      tab(2, "chrome://newtab/", { pendingUrl: "https://x.test/typed" }),
+      tab(3, hubPageUrl)
+    ],
+    { hubTabId: 1, hubPageUrl }
+  );
+  assert.deepEqual(plan.map((candidate) => candidate.id), [3]);
+});
+
+test("planBlankHubClose never selects a tab in a user-made group (M-1c)", () => {
+  const hubPageUrl = "chrome-extension://abc/src/newtab/index.html";
+  const ownedGroupIds = new Set([11]);
+  const plan = planBlankHubClose(
+    [
+      tab(1, hubPageUrl),
+      tab(2, hubPageUrl, { groupId: 8 }),
+      tab(3, "chrome://newtab/", { groupId: 11 }),
+      tab(4, hubPageUrl)
+    ],
+    { hubTabId: 1, hubPageUrl, ownedGroupIds }
+  );
+  assert.deepEqual(plan.map((candidate) => candidate.id), [3, 4]);
 });

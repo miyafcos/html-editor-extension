@@ -188,9 +188,17 @@ function storageRecord(entries, now) {
     ...Object.fromEntries(entries.map((entry) => [`entry:${entry.id}`, entry])),
     "index:newtab": entries,
     "index:panel": entries,
-    "excerpt:doc-weekly": {
-      excerpt: "今週の進み具合と、次に確認することを短くまとめたページです。見出し、表、チェック項目を含む構成をそのまま把握できます。",
-      shape: { headings: 2, tables: 1, maxTableRows: 4, ok: 3, warn: 1, ng: 0, figures: 1 },
+    // Point the hub-index reader at a file that does not exist. Without this the
+    // default source (the developer's own hub index on this machine) is read and
+    // real document titles end up in the store screenshots (2026-12-07).
+    "hubIndex:settings": { sourceUrl: "file:///C:/__html_hub_screenshots__/no-index/search.json" },
+    // v0.17 reads the `excerpt2:` cache (the legacy `excerpt:` keys are purged on
+    // start-up), and the readable card also shows headings and the fetched size.
+    "excerpt2:doc-weekly": {
+      excerpt: "今週の進み具合と、次に確認することを短くまとめたページです。見出し、表、チェック項目を含む構成をそのまま把握できます。数字は母数つきで書き、未確認の項目は【要確認】で別枠にしています。",
+      headings: ["今週の進み", "次に確認すること", "残っている項目"],
+      bytes: 18_432,
+      shape: { headings: 3, tables: 1, maxTableRows: 4, ok: 3, warn: 1, ng: 0, figures: 1 },
       fetchedAt: now,
       lastSeenAt: now
     }

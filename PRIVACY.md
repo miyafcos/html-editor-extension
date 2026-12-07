@@ -1,12 +1,12 @@
 # Privacy Policy — HTML Hub
 
-**Last updated: 2026-09-01**
+**Last updated: 2026-12-07**
 
 ## Summary
 
 HTML Hub does not collect, transmit, or sell any user data.
 Everything the extension stores stays in the browser's local storage on your own device.
-There is no backend server, no analytics, no telemetry, and no third-party service of any kind.
+The developer operates no backend server, and there are no analytics, no telemetry, and no third-party services of any kind.
 
 ## What the extension stores
 
@@ -29,10 +29,12 @@ All data below is written to `chrome.storage.local` on your device and never lea
 
 ## Network activity
 
-The extension makes network requests in exactly two cases, both to documents you yourself opened:
+The extension makes network requests in exactly four cases. All of them stay on your own device or go to documents you yourself opened:
 
 1. Fetching a document you catalogued, to generate its preview and to check whether the file still exists.
 2. Fetching the local HTML file being edited, to load it into the editor.
+3. Optional: reading a catalog index file (JSON) on your own disk (`file://`), if you have one, to list those documents on the new tab page.
+4. Optional: if you run a companion catalog server on your own computer, sending the tags you add or remove on the new tab page to it at the loopback address `http://127.0.0.1:8993`. Loopback traffic never leaves your device. If no such server is running, tag editing is simply turned off.
 
 No request is ever made to a server operated by the developer or by any third party.
 No page content, URL, or usage data is ever uploaded anywhere.
@@ -67,7 +69,7 @@ Contact: miyazaki.fcos@gmail.com
 
 # プライバシーポリシー — HTML Hub
 
-**最終更新: 2026-09-01**
+**最終更新: 2026-12-07**
 
 ## 要約
 
@@ -96,10 +98,12 @@ HTML Hub は、利用者のデータを収集・送信・販売しません。
 
 ## 通信
 
-この拡張機能が通信を行うのは、利用者自身が開いた文書に対する次の 2 つの場合だけです。
+この拡張機能が通信を行うのは、次の 4 つの場合だけです。いずれも利用者の端末の中か、利用者自身が開いた文書に対するものです。
 
 1. カタログに登録された文書を取得し、プレビューの生成とファイルの存在確認を行うとき
 2. 編集対象のローカル HTML ファイルをエディタに読み込むとき
+3. 任意: 利用者の端末にある資料の目録ファイル（JSON・`file://`）を、新しいタブページに一覧として出すために読むとき
+4. 任意: 利用者が自分のパソコンで目録のサーバーを動かしている場合に、新しいタブページで付け外ししたタグを、ループバックアドレス `http://127.0.0.1:8993` のそのサーバーへ送るとき。ループバックの通信は端末の外に出ません。サーバーが動いていなければ、タグの編集は使えないだけです。
 
 開発者や第三者が運営するサーバーへのリクエストは一切行いません。
 ページの内容・URL・利用状況が外部に送信されることはありません。

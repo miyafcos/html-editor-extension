@@ -175,3 +175,74 @@ python scripts/mkzip.py          # release/HTMLHub_v<version>.zip ができる
 - **permission を増やすと再び精査対象になる。** 減らす分には審査が早くなる
 - 審査中に新しいパッケージを上げると、審査中のものが差し替わる（並行しては走らない）
 - スクリーンショットを撮り直す場合は上の「スクリーンショットの再生成」を参照
+
+---
+
+## v0.15.1 の審査結果
+
+**2026-09-03 に審査通過・公開**（2026-09-01 提出なので約2日）。`<all_urls>` と新しい
+タブの置換があっても、justifications.md を全欄埋めておけばこの程度で通る。
+
+## v0.20.0 の提出（2026-09-04）
+
+ステータス「審査待ち」。0.15.1 → 0.20.0 の manifest 差分は **`nativeMessaging` の
+追加だけ**（host_permissions・拡張名・説明文はすべて同一）。
+
+踏んだ点:
+
+- **permission が増えると、プライバシータブに空欄が新設される。** 今回は
+  「nativeMessaging が必要な理由」。埋めるまでヘッダーが「審査のため送信」ではなく
+  **「送信できない理由」** の表示になり、送信できない。文面は justifications.md の
+  該当セクションをそのまま貼れば済む（このリポジトリでは追加済みだった）
+- 掲載情報・データ使用の申告・リモートコードの回答（いいえ）・3 つの表明チェックは
+  **前回の入力がすべて保持されていた**。触る必要はない
+- **「審査のため送信」ボタンはパッケージタブには出ない。** パッケージタブのヘッダーは
+  「以前のバージョンにロールバック / 新しいパッケージをアップロード」に変わる。
+  送信はストアの掲載情報・プライバシーなど他のタブのヘッダーから行う
+- 確認ダイアログの「審査の合格後に自動的に公開する」は最初からチェック済みで出た
+
+### ブラウザ操作の経路（2026-09-04）
+
+claude-in-chrome 拡張はこの日も未接続だったため、CDP + Playwright で操作した。
+
+- ClaudeChrome を `--remote-debugging-port=9333` で起動（9222 は OracleChrome が使用中）。
+  そのまま devconsole の URL を開かせ、`connect_over_cdp` で掴む
+- **Google の本人確認（再ログイン）は自動化ブラウザでは突破できない。** 「次へ」は
+  ロケータでも座標クリックでも遷移しない。ここだけ宮崎さんに手動でログインしてもらう
+- 「新しいパッケージをアップロード」は **file chooser を開かない**。ボタンを押すと
+  ページ内にアップロードダイアログが出るので、その中の `input[type=file]` へ
+  `set_input_files()` で直接投入する（`expect_file_chooser` はタイムアウトする）
+## v0.20.0 の審査結果
+
+**2026-09-07 の時点で審査通過・公開済み** (ダッシュボード「ステータス: 公開済み - 一般公開 / バージョン 0.20.0」で確認。2026-09-04 提出なので 3 日以内)。`nativeMessaging` の追加があっても、justifications を埋めておけば初回と同程度で通った。
+
+## v0.21.0 の提出 (2026-09-07)
+
+「最近」行の最終閲覧日時・回数のインライン表示 (fab13f8 / 1e5ad1f / 441d17a)。manifest 差分は **version だけ** (permission・host_permissions・名前・説明は 0.20.0 と同一 — `python -X utf8` で両 zip の manifest を突合)。
+
+```
+release/HTMLHub_v0.21.0.zip   (34 エントリ / 157.1 KB / manifest.json ルート / 区切り '/')
+```
+
+14:52 に「審査のため送信」→ トースト「この 拡張機能 は審査のために送信されました。」→ ステータス「審査待ち」(ドラフト 0.21.0 / 公開済み 0.20.0)。「審査の合格後に自動的に公開する」はチェック済みのまま送信。
+
+### ブラウザ操作の経路と踏んだ点 (2026-09-07)
+
+claude-in-chrome 拡張は未接続だったため、前回同様 ClaudeChrome (`--remote-debugging-port=9333`) を CDP で操作した。Google のセッションは 9/4 のものが残っており再ログイン不要だった。
+
+- **「新しいパッケージをアップロード」を押すとページ内ダイアログが開き、`input[type=file]` (accept `.zip,.crx`) が現れる。** ネイティブのファイル選択は開かない (前回どおり)
+- **CDP `DOM.setFileInputFiles` でフルパスを渡すと、File 名がフルパスのままダッシュボードへ渡り、再開型アップロード (`uploadv4`) が 503 で止まって「0% 完了」のまま固まった。** ページ内で `new File([bytes], 'HTMLHub_v0.21.0.zip')` を組み立てて `input.files` に DataTransfer 経由で入れ、`change` を発火させたら通った (Playwright の `set_input_files` も同じ CDP を使うので、同じ症状になり得る)
+- **ClaudeChrome の窓が他の窓の後ろにあると、数分で `Runtime.evaluate` と `Page.captureScreenshot` が返らなくなる** (被覆判定によるバックグラウンド抑制)。`--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion --window-position=-32000,-32000` で立て直すと安定した (OracleChrome と同じ構成)。固まったタブは `Target.closeTarget` で閉じ、新しいタブで状態を読み直せばよい (アップロードはサーバー側で完了していた)
+- 「審査のため送信」は掲載情報タブのヘッダーにあり、確認ダイアログのボタンも同名。送信後 6 秒ほどでトースト、8 秒ほどでステータスが「審査待ち」に変わる
+
+## v0.22.0 の準備 (2026-12-07・未提出)
+
+新しいタブの作り直し (目録の木・年月・タグの付け外し・同じ題名の版のまとめ・全語を含む検索・1 回だけ開いた HTML/PDF を「最近」に残す) と、保存域が満杯で新しいタブが空になった不具合の直し (dfa8e61 〜 d189a18・ded9675・3f5149f)。manifest 差分は **version と `unlimitedStorage` の追加だけ** (`python -X utf8` で両 zip の manifest を突合)。
+
+```
+release/HTMLHub_v0.22.0.zip   (34 エントリ / 166.8 KB / manifest.json ルート / 区切り '/')
+```
+
+- 新しい権限 `unlimitedStorage` の理由は `store/justifications.md` に追記済み。ダッシュボードの「プライバシーへの取り組み」タブに貼る。
+- `PRIVACY.md` の「通信」を 4 つに更新 (手元の目録ファイルの読み込みと、手元のハブのサーバー `http://127.0.0.1:8993` へのタグの送信)。ストアのプライバシーポリシー URL は GitHub の master を指すので、**提出の前に push して公開側を更新する**こと。
+- **スクリーンショットで踏んだ点:** 撮影用の使い捨てプロファイルでも、拡張は既定の目録 (`DEFAULT_HUB_INDEX_URL` = 開発機の本物の目録) を読むため、本物の資料の題名が 2 枚に写った。`scripts/shots.mjs` で `hubIndex:settings` を存在しないファイルへ向けて撮り直した。撮影後の目視は必ず全数で行う。

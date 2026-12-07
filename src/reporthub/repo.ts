@@ -116,7 +116,7 @@ async function migrateSchemaV3(): Promise<void> {
     record[key] = entry;
   }
   record[PANEL_INDEX_KEY] = trimPanelIndex(migrated);
-  record[NEW_TAB_INDEX_KEY] = trimNewTabIndex(migrated);
+  Object.assign(record, newTabIndexRecord(buildNewTabIndex(migrated)));
   record[META_KEY] = { schemaVersion: 3, backfillDoneAt: meta.backfillDoneAt } satisfies Meta;
   if (!hasStoredRules) record[SERVICE_RULES_KEY] = serviceRules;
   await chrome.storage.local.set(record);
@@ -197,7 +197,7 @@ export function putEntry(e: ReportEntry): Promise<void> {
     await chrome.storage.local.set({
       [entryStorageKey(e.id)]: e,
       [PANEL_INDEX_KEY]: trimPanelIndex([...panelBase, e]),
-      [NEW_TAB_INDEX_KEY]: trimNewTabIndex([...newTabBase, toNewTabIndexEntry(e)])
+      ...newTabIndexRecord(trimNewTabIndex([...newTabBase, toNewTabIndexEntry(e)]))
     });
   });
 }
@@ -210,7 +210,7 @@ export function putEntries(list: ReportEntry[]): Promise<void> {
     const merged = [...byId.values()];
     const record: Record<string, unknown> = {
       [PANEL_INDEX_KEY]: trimPanelIndex(merged),
-      [NEW_TAB_INDEX_KEY]: trimNewTabIndex(merged.map(toNewTabIndexEntry))
+      ...newTabIndexRecord(buildNewTabIndex(merged))
     };
     for (const entry of list) record[entryStorageKey(entry.id)] = entry;
     await chrome.storage.local.set(record);
@@ -305,8 +305,10 @@ export async function rebuildPanelIndex(): Promise<ReportEntry[]> {
 // -------------------- new-tab index --------------------
 
 export const NEW_TAB_INDEX_KEY = "index:newtab";
+export const NEW_TAB_INDEX_VERSION_KEY = "index:newtab:version";
+const NEW_TAB_INDEX_VERSION = 2;
 
-function toNewTabIndexEntry(entry: ReportEntry): NewTabIndexEntry {
+export function toNewTabIndexEntry(entry: ReportEntry): NewTabIndexEntry {
   const {
     id,
     url,
@@ -345,21 +347,38 @@ function trimNewTabIndex(list: NewTabIndexEntry[]): NewTabIndexEntry[] {
   const byId = new Map<string, NewTabIndexEntry>();
   for (const entry of list) byId.set(entry.id, entry);
   return [...byId.values()]
-    .filter(
-      (entry) => !entry.archived && (entry.visitCount >= 2 || entry.pinned || entry.later)
+    .filter((entry) =>
+      !entry.archived && (entry.pinned || entry.later || entry.visitCount >= (entry.kind === "web" ? 2 : 1))
     )
     .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
 }
 
-export async function getNewTabIndex(): Promise<NewTabIndexEntry[] | null> {
-  const got = await chrome.storage.local.get(NEW_TAB_INDEX_KEY);
-  const list = got[NEW_TAB_INDEX_KEY] as NewTabIndexEntry[] | undefined;
-  return Array.isArray(list) ? list : null;
+function buildNewTabIndex(entries: ReportEntry[]): NewTabIndexEntry[] {
+  return trimNewTabIndex(entries.map(toNewTabIndexEntry));
 }
 
-export async function rebuildNewTabIndex(): Promise<NewTabIndexEntry[]> {
-  const list = trimNewTabIndex((await getAllEntries()).map(toNewTabIndexEntry));
-  await chrome.storage.local.set({ [NEW_TAB_INDEX_KEY]: list });
+function newTabIndexRecord(list: NewTabIndexEntry[]) {
+  return { [NEW_TAB_INDEX_KEY]: list, [NEW_TAB_INDEX_VERSION_KEY]: NEW_TAB_INDEX_VERSION };
+}
+
+export function readNewTabIndex(stored: Record<string, unknown>): NewTabIndexEntry[] | null {
+  const list = stored[NEW_TAB_INDEX_KEY];
+  // Rebuild an older index from the ledger so earlier single visits show up too.
+  return stored[NEW_TAB_INDEX_VERSION_KEY] === NEW_TAB_INDEX_VERSION && Array.isArray(list) ? list : null;
+}
+
+export async function getNewTabIndex(): Promise<NewTabIndexEntry[] | null> {
+  return readNewTabIndex(await chrome.storage.local.get([NEW_TAB_INDEX_KEY, NEW_TAB_INDEX_VERSION_KEY]));
+}
+
+export async function rebuildNewTabIndex(entries?: ReportEntry[]): Promise<NewTabIndexEntry[]> {
+  const list = buildNewTabIndex(entries ?? await getAllEntries());
+  try {
+    await chrome.storage.local.set(newTabIndexRecord(list));
+  } catch (error) {
+    // A full storage area (QUOTA_BYTES) must not blank the new tab: serve the rebuilt list from memory.
+    console.warn("HTML Hub: could not store the new-tab index", error);
+  }
   return list;
 }
 

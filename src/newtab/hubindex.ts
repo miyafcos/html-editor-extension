@@ -6,6 +6,12 @@ export interface HubIndexRow {
   g: string[];
   m: string;
   p: string;
+  r?: "knowledge" | "log" | "disposable" | "unclassified";
+  s?: string;
+  k?: "converted";
+  gk?: string;
+  gn?: number;
+  gl?: boolean;
 }
 
 export interface HubIndexSnapshot {
@@ -19,7 +25,13 @@ export interface HubIndexMatch {
   score: number;
 }
 
-type HubIndexCache = HubIndexSnapshot;
+export interface HubIndexGroupMatch extends HubIndexMatch {
+  olderRows?: HubIndexRow[];
+}
+
+interface HubIndexCache extends HubIndexSnapshot {
+  version: number;
+}
 
 interface HubIndexSettings {
   sourceUrl?: unknown;
@@ -29,14 +41,39 @@ export const HUB_INDEX_CACHE_KEY = "hubIndex";
 export const HUB_INDEX_SETTINGS_KEY = "hubIndex:settings";
 export const DEFAULT_HUB_INDEX_URL = "file:///C:/Users/miyaz/AppData/Local/AIHtmlHubMirror/mobile/search.json";
 const HUB_INDEX_TTL_MS = 6 * 60 * 60 * 1000;
-const MAX_ROWS = 10_000;
+// Older caches were projected without rank, source and version metadata.
+const HUB_INDEX_CACHE_VERSION = 2;
+// ponytail: hard row cap so a broken index cannot hang the new tab; the hub passed 10,000 rows
+// (21,907 on 2026-12-07) and the old cap silently dropped the whole index. Raise again or page the
+// index if the hub grows past this.
+const MAX_ROWS = 100_000;
 const MAX_TEXT_LENGTH = 2_000;
-const MAX_TAGS = 50;
 const pendingLoads = new Map<string, Promise<HubIndexSnapshot>>();
 const sessionSnapshots = new Map<string, HubIndexSnapshot>();
 
 function normalizedText(value: string): string {
-  return value.trim().toLowerCase().normalize("NFC");
+  return value.normalize("NFKC").toLowerCase();
+}
+
+function buildSearchFields(row: HubIndexRow) {
+  return {
+    title: normalizedText(row.t),
+    tags: row.g.map(normalizedText),
+    description: normalizedText(row.d),
+    category: normalizedText(row.c),
+    source: normalizedText(row.s ?? "")
+  };
+}
+
+const searchFields = new WeakMap<HubIndexRow, ReturnType<typeof buildSearchFields>>();
+
+function indexedSearchFields(row: HubIndexRow) {
+  let fields = searchFields.get(row);
+  if (!fields) {
+    fields = buildSearchFields(row);
+    searchFields.set(row, fields);
+  }
+  return fields;
 }
 
 function validText(value: unknown): value is string {
@@ -58,9 +95,9 @@ function projectRow(value: unknown): HubIndexRow | null {
   if (typeof row.i !== "string" || !/^[0-9a-f]{12}$/i.test(row.i)) return null;
   if (!validText(row.t) || !validText(row.d) || !validText(row.c) || !validText(row.m) || !validText(row.p)) return null;
   if (!row.t.trim() || !row.c.trim() || !row.m.trim() || !Number.isFinite(Date.parse(row.m))) return null;
-  if (!Array.isArray(row.g) || row.g.length > MAX_TAGS || !row.g.every(validText)) return null;
+  if (!Array.isArray(row.g) || !row.g.every(validText)) return null;
   if (!safeRelativeHtmlPath(row.p, row.i)) return null;
-  return {
+  const projected: HubIndexRow = {
     i: row.i.toLowerCase(),
     t: row.t,
     d: row.d,
@@ -69,6 +106,18 @@ function projectRow(value: unknown): HubIndexRow | null {
     m: row.m,
     p: row.p.replaceAll("\\", "/")
   };
+  if (row.r === "knowledge" || row.r === "log" || row.r === "disposable" || row.r === "unclassified") {
+    projected.r = row.r;
+  }
+  if (validText(row.s) && row.s.trim()) projected.s = row.s.trim().normalize("NFC");
+  if (row.k === "converted") projected.k = row.k;
+  if (validText(row.gk) && row.gk.trim()) projected.gk = row.gk;
+  if (typeof row.gn === "number" && Number.isSafeInteger(row.gn) && row.gn >= 2 && row.gn <= MAX_ROWS) {
+    projected.gn = row.gn;
+  }
+  if (typeof row.gl === "boolean") projected.gl = row.gl;
+  indexedSearchFields(projected);
+  return projected;
 }
 
 function projectRows(value: unknown): HubIndexRow[] | null {
@@ -111,7 +160,8 @@ export function isHubIndexSnapshotFresh(snapshot: HubIndexSnapshot, now = Date.n
 function readCache(value: unknown, sourceUrl: string, now: number): HubIndexSnapshot | null {
   if (!value || typeof value !== "object") return null;
   const cache = value as Partial<HubIndexCache>;
-  if (cache.sourceUrl !== sourceUrl || typeof cache.fetchedAt !== "number" || !Number.isFinite(cache.fetchedAt)) return null;
+  if (cache.version !== HUB_INDEX_CACHE_VERSION || cache.sourceUrl !== sourceUrl) return null;
+  if (typeof cache.fetchedAt !== "number" || !Number.isFinite(cache.fetchedAt)) return null;
   if (!isHubIndexSnapshotFresh(cache as HubIndexSnapshot, now)) return null;
   const rows = projectRows(cache.rows);
   return rows ? { sourceUrl, rows, fetchedAt: cache.fetchedAt } : null;
@@ -119,12 +169,12 @@ function readCache(value: unknown, sourceUrl: string, now: number): HubIndexSnap
 
 async function fetchHubIndex(sourceUrl: string): Promise<HubIndexSnapshot> {
   try {
-    const response = await fetch(sourceUrl);
+    const response = await fetch(sourceUrl, { cache: "no-store" });
     if (!response.ok) throw new Error(`Hub index fetch failed: ${response.status}`);
     const rows = projectRows(await response.json());
     if (!rows) throw new Error("Hub index has an invalid shape");
     const snapshot: HubIndexSnapshot = { sourceUrl, rows, fetchedAt: Date.now() };
-    const cache: HubIndexCache = snapshot;
+    const cache: HubIndexCache = { ...snapshot, version: HUB_INDEX_CACHE_VERSION };
     try {
       await chrome.storage.local.set({ [HUB_INDEX_CACHE_KEY]: cache });
     } catch {
@@ -164,19 +214,118 @@ export async function loadHubIndex(): Promise<HubIndexSnapshot | null> {
   }
 }
 
-export function searchHubIndex(rows: HubIndexRow[], query: string): HubIndexMatch[] {
-  const needle = normalizedText(query);
-  if (!needle) return [];
+export async function refreshHubIndex(sourceUrl: string): Promise<HubIndexSnapshot | null> {
+  const snapshot = await fetchHubIndex(sourceUrl);
+  if (!snapshot.rows.length) return null;
+  sessionSnapshots.set(sourceUrl, snapshot);
+  return snapshot;
+}
+
+export async function invalidateHubIndexCache(sourceUrl: string): Promise<void> {
+  sessionSnapshots.delete(sourceUrl);
+  try {
+    await chrome.storage.local.remove(HUB_INDEX_CACHE_KEY);
+  } catch {
+    // The current tab already has the confirmed tags.
+  }
+}
+
+function includeHubIndexRow(row: HubIndexRow, includeExcluded: boolean): boolean {
+  return includeExcluded || (row.r !== "disposable" && row.k !== "converted");
+}
+
+export function searchHubIndex(rows: HubIndexRow[], query: string, includeExcluded = false): HubIndexMatch[] {
+  const text = normalizedText(query).trim();
+  if (!text) return [];
+  const terms = new Set(text.split(/\s+/));
   const matches: HubIndexMatch[] = [];
   for (const row of rows) {
+    if (!includeHubIndexRow(row, includeExcluded)) continue;
+    const { title, tags, description, category, source } = indexedSearchFields(row);
     let score = 0;
-    if (normalizedText(row.t).includes(needle)) score = 4;
-    else if (row.g.some((tag) => normalizedText(tag).includes(needle))) score = 3;
-    else if (normalizedText(row.d).includes(needle)) score = 2;
-    else if (normalizedText(row.c).includes(needle)) score = 1;
+    for (const term of terms) {
+      if (title.includes(term)) score += 4;
+      else if (tags.some((tag) => tag.includes(term))) score += 3;
+      else if (description.includes(term)) score += 2;
+      else if (category.includes(term) || source.includes(term)) score += 1;
+      else {
+        score = 0;
+        break;
+      }
+    }
     if (score) matches.push({ row, score });
   }
   return matches.sort((left, right) => right.score - left.score);
+}
+
+/** Rows newest first, for browsing without a query. */
+export function recentHubIndexRows(rows: HubIndexRow[], includeExcluded = false): HubIndexMatch[] {
+  return rows
+    .filter((row) => includeHubIndexRow(row, includeExcluded))
+    .map((row) => ({ row, score: 0, at: Date.parse(row.m) }))
+    .sort((left, right) => right.at - left.at)
+    .map(({ row, score }) => ({ row, score }));
+}
+
+/**
+ * Keep a group's highest-scoring match and show it under the newest version that passes the
+ * current filter (not the index's own latest, which may be excluded as disposable/converted).
+ */
+export function groupHubIndexMatches(
+  rows: HubIndexRow[],
+  matches: HubIndexMatch[],
+  includeExcluded = false
+): HubIndexGroupMatch[] {
+  const members = new Map<string, HubIndexRow[]>();
+  for (const row of rows) {
+    if (!row.gk || !includeHubIndexRow(row, includeExcluded)) continue;
+    const list = members.get(row.gk);
+    if (list) list.push(row);
+    else members.set(row.gk, [row]);
+  }
+  const groups = new Map<string, { latest?: HubIndexRow; older: HubIndexRow[] }>();
+  for (const [gk, list] of members) {
+    const sorted = list
+      .map((row) => ({ row, at: Date.parse(row.m) || 0 }))
+      .sort((left, right) => right.at - left.at)
+      .map(({ row }) => row);
+    groups.set(gk, { latest: sorted[0], older: sorted.slice(1) });
+  }
+
+  const seen = new Set<string>();
+  const result: HubIndexGroupMatch[] = [];
+  for (const match of matches) {
+    const { gk } = match.row;
+    if (!gk) {
+      result.push(match);
+      continue;
+    }
+    const group = groups.get(gk);
+    if (!group?.latest || seen.has(gk)) continue;
+    seen.add(gk);
+    result.push({
+      row: group.latest,
+      score: match.score,
+      olderRows: group.older
+    });
+  }
+  return result;
+}
+
+export function findHubIndexRowById(snapshot: unknown, id: string, settings?: unknown): HubIndexRow | null {
+  if (!/^[0-9a-f]{12}$/i.test(id) || !snapshot || typeof snapshot !== "object") return null;
+  const sourceUrl = readSourceUrl(settings);
+  const cache = snapshot as Partial<HubIndexCache>;
+  if (!sourceUrl || cache.sourceUrl !== sourceUrl || !isHubIndexSnapshotFresh(cache as HubIndexSnapshot)) return null;
+  const rows = cache.rows;
+  if (!Array.isArray(rows) || rows.length > MAX_ROWS) return null;
+  const normalizedId = id.toLowerCase();
+  const candidate = rows.find((row) => (
+    row && typeof row === "object" &&
+    typeof (row as { i?: unknown }).i === "string" &&
+    (row as { i: string }).i.toLowerCase() === normalizedId
+  ));
+  return candidate ? projectRow(candidate) : null;
 }
 
 export function hubIndexRowUrl(row: HubIndexRow, sourceUrl: string): string | null {

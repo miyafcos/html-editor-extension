@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { FocusEvent as ReactFocusEvent, MouseEvent as ReactMouseEvent } from "react";
 import {
   NEW_TAB_INDEX_KEY,
+  NEW_TAB_INDEX_VERSION_KEY,
   SERVICE_RULES_KEY,
   ensureSchemaV3,
   getEntry,
@@ -10,12 +11,26 @@ import {
   patchEntry,
   putEntry,
   promoteServiceRules,
-  removeEntries
+  readNewTabIndex,
+  rebuildNewTabIndex,
+  removeEntries,
+  toNewTabIndexEntry
 } from "../reporthub/repo";
-import { UNDO_KEY } from "../reporthub/tabops";
+import {
+  CLOSESET_PREFIX,
+  UNDO_KEY,
+  formatCloseSetTime,
+  listCloseSets,
+  markCloseSetUrlsReopened,
+  pruneCloseSets,
+  putCloseSet,
+  remainingCloseSetItems,
+  removeCloseSet
+} from "../reporthub/tabops";
 import {
   DEFAULT_SETTINGS,
   FALLBACK_GROUP,
+  type CloseSet,
   type NewTabIndexEntry,
   type ReportEntry,
   type ServiceRule,
@@ -31,16 +46,38 @@ import {
   matchServiceRule,
   normalizeTarget,
   parentDir,
+  pathToFileUrl,
   serviceHostname
 } from "../reporthub/url";
-import type { HtmlPreviewData } from "./preview";
-import type { HubIndexMatch, HubIndexSnapshot } from "./hubindex";
-import { S } from "./strings";
+import { classifyKind, parseHubGroupTitle, planCloseAll, planDuplicateClose } from "../reporthub/tabpolicy";
+import { ClockIcon, CloseAllIcon, CloseIcon, DocumentIcon, FolderIcon, PinIcon } from "./icons";
+import {
+  LocalSearchClientError,
+  fileUrlToWindowsPath,
+  localResultWindowsPath,
+  localSearchClient,
+  normalizeLocalSearchQuery,
+  openTypedPath,
+  parseTypedLocalPath,
+  type LocalSearchResponse,
+  type LocalSearchResult,
+  type LocalSearchState,
+  type TypedLocalPath
+} from "./localsearch";
+import { getHtmlPreview, initializePreviewCache, type HtmlPreviewData } from "./preview";
+import type { HubIndexRow, HubIndexSnapshot } from "./hubindex";
+import { HubBrowser } from "./HubBrowser";
+import { buildHubBrowseIndex, filterHubMonth, filterHubTree, hubMonth, readHubTreeLayout, scopeHubBrowse, type HubTreeLayout } from "./hubtree";
+import {
+  confirmHubTagChange, HubTagError, projectHubTagChanges, readHubTagQueue, rememberHubTagQueue, writeHubTags,
+  type HubTagChange, type HubTagQueue, type HubTagStatus
+} from "./hubtags";
+import { formatPreviewSize, rowMeta, S } from "./strings";
 
 type Kind = ReportEntry["kind"];
 type KindFilter = "all" | Kind;
 type Band = "open" | "recent" | "later";
-type CollapsibleBand = Band | "bookmarks" | "hubIndex";
+type CollapsibleBand = Band | "bookmarks" | "hubIndex" | "localSearch";
 
 interface HubEntry extends NewTabIndexEntry {
   tabId?: number;
@@ -51,6 +88,9 @@ interface HubEntry extends NewTabIndexEntry {
 interface ToastState {
   text: string;
   undo?: { entry: HubEntry; ts: number };
+  undoCloseSet?: CloseSet;
+  undoCloseAll?: { ts: number; closeSetId?: string };
+  durationMs?: number;
 }
 
 interface PreviewState {
@@ -60,7 +100,9 @@ interface PreviewState {
   anchorTop: number;
   left: number;
   top: number;
+  source: "pointer" | "keyboard";
   html?: HtmlPreviewData;
+  hubRow?: HubIndexRow | null;
 }
 
 type HubIndexModule = typeof import("./hubindex");
@@ -70,13 +112,23 @@ interface HubIndexState {
   snapshot: HubIndexSnapshot | null;
 }
 
+interface LocalSearchView {
+  query: string;
+  results: LocalSearchResult[];
+  total: number | null;
+  nextCursor: string | null;
+  pages: number;
+  status: "idle" | "loading" | "ready" | "config-missing" | "error";
+  errorState: string | null;
+}
+
 const KINDS: Kind[] = ["web", "html", "pdf"];
 const KIND_FILTERS: KindFilter[] = ["all", ...KINDS];
 const BANDS: Band[] = ["open", "recent", "later"];
-const COLLAPSIBLE_BANDS: CollapsibleBand[] = ["open", "recent", "bookmarks", "hubIndex", "later"];
+const COLLAPSIBLE_BANDS: CollapsibleBand[] = ["open", "recent", "bookmarks", "hubIndex", "localSearch", "later"];
 const SILENT_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const LAYOUT_STORAGE_KEY = "tabhub:layout";
-const PREVIEW_WIDTH = 340;
+const PREVIEW_WIDTH = 460;
 const PREVIEW_GAP = 10;
 const PREVIEW_EDGE = 8;
 const PREVIEW_HOVER_DELAY_MS = 200;
@@ -84,15 +136,38 @@ const LEDGER_MAINTENANCE_DELAY_MS = 1000;
 const SETTINGS_STORAGE_KEY = "settings";
 const META_STORAGE_KEY = "meta";
 
+function emptyLocalSearchView(query = ""): LocalSearchView {
+  return {
+    query,
+    results: [],
+    total: null,
+    nextCursor: null,
+    pages: 0,
+    status: "idle",
+    errorState: null
+  };
+}
+
 interface LayoutState {
   kind: KindFilter;
   collapsedBands: CollapsibleBand[];
   selectedServices: string[];
   selectedCategories: string[];
+  includeExcludedHubIndex: boolean;
+  hubTree: HubTreeLayout;
+}
+
+interface TabstripState {
+  count: number;
+  canCollapse: boolean;
+  canExpand: boolean;
+  duplicates: number;
+  closeable: number;
 }
 
 interface NewTabBootstrap {
   settings: Settings;
+  kindScope: KindFilter;
   schemaVersion: number;
   serviceRules: ServiceRulesStore | null;
   index: NewTabIndexEntry[] | null;
@@ -103,23 +178,32 @@ async function getNewTabBootstrap(): Promise<NewTabBootstrap> {
     SETTINGS_STORAGE_KEY,
     META_STORAGE_KEY,
     SERVICE_RULES_KEY,
-    NEW_TAB_INDEX_KEY
+    NEW_TAB_INDEX_KEY,
+    NEW_TAB_INDEX_VERSION_KEY
   ]);
-  const storedSettings = got[SETTINGS_STORAGE_KEY] as Partial<Settings> | undefined;
+  const storedSettings = got[SETTINGS_STORAGE_KEY] as (Partial<Settings> & { kindScope?: unknown }) | undefined;
+  const storedKindScope = storedSettings?.kindScope;
   const storedMeta = got[META_STORAGE_KEY] as { schemaVersion?: unknown } | undefined;
-  const storedIndex = got[NEW_TAB_INDEX_KEY] as NewTabIndexEntry[] | undefined;
   return {
     settings: { ...DEFAULT_SETTINGS, ...storedSettings },
+    kindScope: KIND_FILTERS.includes(storedKindScope as KindFilter) ? storedKindScope as KindFilter : "all",
     schemaVersion: typeof storedMeta?.schemaVersion === "number" ? storedMeta.schemaVersion : 1,
     serviceRules: Object.prototype.hasOwnProperty.call(got, SERVICE_RULES_KEY)
       ? got[SERVICE_RULES_KEY] as ServiceRulesStore
       : null,
-    index: Array.isArray(storedIndex) ? storedIndex : null
+    index: readNewTabIndex(got)
   };
 }
 
 function readLayoutState(): LayoutState {
-  const fallback: LayoutState = { kind: "all", collapsedBands: [], selectedServices: [], selectedCategories: [] };
+  const fallback: LayoutState = {
+    kind: "all",
+    collapsedBands: [],
+    selectedServices: [],
+    selectedCategories: [],
+    includeExcludedHubIndex: false,
+    hubTree: readHubTreeLayout()
+  };
   try {
     const stored = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) ?? "null") as Partial<LayoutState> | null;
     if (!stored || !KIND_FILTERS.includes(stored.kind as KindFilter)) return fallback;
@@ -137,7 +221,14 @@ function readLayoutState(): LayoutState {
           .map((category) => category.trim().normalize("NFC"))
           .filter(Boolean))]
       : [];
-    return { kind: stored.kind as KindFilter, collapsedBands: [...new Set(collapsedBands)], selectedServices, selectedCategories };
+    return {
+      kind: stored.kind as KindFilter,
+      collapsedBands: [...new Set(collapsedBands)],
+      selectedServices,
+      selectedCategories,
+      includeExcludedHubIndex: stored.includeExcludedHubIndex === true,
+      hubTree: readHubTreeLayout(stored.hubTree)
+    };
   } catch {
     return fallback;
   }
@@ -150,46 +241,9 @@ async function getLedgerEntriesOnly(): Promise<ReportEntry[]> {
   return keys.map((key) => stored[key]).filter((value): value is ReportEntry => Boolean(value && typeof value === "object"));
 }
 
-function buildNewTabIndex(entries: ReportEntry[]): NewTabIndexEntry[] {
-  return entries
-    .filter((entry) => !entry.archived && (entry.visitCount >= 2 || entry.pinned || entry.later))
-    .map(compact)
-    .sort((left, right) => right.lastSeenAt - left.lastSeenAt);
-}
-
-function compact(entry: ReportEntry): NewTabIndexEntry {
-  const {
-    id,
-    url,
-    path,
-    key,
-    title,
-    group,
-    lastSeenAt,
-    visitCount,
-    pinned,
-    archived,
-    kind,
-    service,
-    later,
-    laterAt
-  } = entry;
-  return {
-    id,
-    url,
-    path,
-    key,
-    title,
-    group,
-    lastSeenAt,
-    visitCount,
-    pinned,
-    archived,
-    kind,
-    service,
-    later,
-    laterAt
-  };
+async function readOrRebuildNewTabIndex(): Promise<NewTabIndexEntry[]> {
+  const stored = await getNewTabIndex();
+  return stored ?? rebuildNewTabIndex(await getLedgerEntriesOnly());
 }
 
 function searchText(entry: HubEntry): string {
@@ -200,6 +254,36 @@ function searchText(entry: HubEntry): string {
 
 function faviconUrl(url: string): string {
   return chrome.runtime.getURL(`/_favicon/?pageUrl=${encodeURIComponent(url)}&size=32`);
+}
+
+function CollapseTabsIcon() {
+  return (
+    <svg className="tabstrip-action-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3" y="3" width="10" height="7" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="6" y="10" width="11" height="7" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M4 13.5h3.8m0 0-1.5-1.5m1.5 1.5-1.5 1.5M16 6.5h-3.8m0 0 1.5-1.5m-1.5 1.5 1.5 1.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ExpandTabsIcon() {
+  return (
+    <svg className="tabstrip-action-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3" y="3" width="10" height="7" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="6" y="10" width="11" height="7" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M9.3 9.4 5 5.1m0 0v2.3m0-2.3h2.3M10.7 10.6 15 14.9m0 0v-2.3m0 2.3h-2.3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function CloseDuplicatesIcon() {
+  return (
+    <svg className="tabstrip-action-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3" y="3" width="10" height="9" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="6" y="7" width="11" height="10" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="m11.5 11.5 3 3m0-3-3 3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 }
 
 // The SVG hex values below are the approved artwork from spec v0.15.1 and are
@@ -407,6 +491,7 @@ function BookmarkStrip({
                   onOpen(node.url!);
                 }}
               >
+                <Favicon url={node.url} rule={getRule(node.url)} />
                 <span>{node.title || node.url}</span>
               </button>
             ) : (
@@ -419,7 +504,7 @@ function BookmarkStrip({
                   setOpenPath((current) => [...current, node]);
                 }}
               >
-                <span className="bookmark-dropdown-folder" aria-hidden="true">▸</span>
+                <FolderIcon className="bookmark-dropdown-icon" />
                 <span>{node.title}</span>
               </button>
             )
@@ -457,39 +542,166 @@ function BookmarkResult({
   );
 }
 
-interface HubIndexDisplayMatch extends HubIndexMatch {
-  url: string;
+function localResultExtension(name: string, kind?: LocalSearchResult["kind"]): string | null {
+  if (kind === "directory") return null;
+  return name.match(/\.[^.\\/]+$/)?.[0] ?? null;
 }
 
-function HubIndexResult({
-  match,
-  onOpen
+function isCancelledLocalSearch(state: string | undefined): boolean {
+  return state === "cancelled";
+}
+
+function localResultOpenable(result: LocalSearchResult): boolean {
+  return result.kind === "file" && /\.(?:html?|pdf)$/i.test(result.name);
+}
+
+function localResultIcon(result: LocalSearchResult) {
+  if (result.kind === "directory") return <FolderIcon className="type-icon" />;
+  if (/\.html?$/i.test(result.name)) return <HtmlTypeIcon />;
+  if (/\.pdf$/i.test(result.name)) return <PdfTypeIcon />;
+  return <DocumentIcon className="type-icon" />;
+}
+
+function formatLocalModified(modified: string | null): string | null {
+  if (!modified) return null;
+  const value = new Date(modified);
+  if (Number.isNaN(value.getTime())) return null;
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}`;
+}
+
+/** Local calendar day as a sortable number, e.g. 20260907. */
+function localDayKey(ms: number): number {
+  const date = new Date(ms);
+  return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+}
+
+function localTypedPathOpenable(path: string): boolean {
+  return /\.(?:html?|pdf)$/i.test(path);
+}
+
+function LocalPathRow({
+  typed,
+  error,
+  onOpenFolder,
+  onReveal,
+  onOpenFile
 }: {
-  match: HubIndexDisplayMatch;
-  onOpen: (url: string) => void;
+  typed: TypedLocalPath;
+  error: string | null;
+  onOpenFolder: () => void;
+  onReveal: () => void;
+  onOpenFile: () => void;
 }) {
-  const { row, url } = match;
-  const tags = row.g.slice(0, 3);
-  const remainingTags = row.g.length - tags.length;
-  const metadata = [row.c, ...tags, remainingTags > 0 ? S.hubIndex.moreTags(remainingTags) : ""]
-    .filter(Boolean)
-    .join(" · ");
+  const openable = typed.kind === "file" && localTypedPathOpenable(typed.path);
   return (
-    <button
-      type="button"
-      className="bookmark-result hub-index-result"
-      data-testid={`hub-index-${row.i}`}
-      data-hub-index-id={row.i}
-      data-category={row.c}
-      title={`${row.t}\n${row.d}\n${url}`}
-      onClick={() => onOpen(url)}
+    <>
+      <article
+        className="hub-row local-search-row local-path-row"
+        data-testid="local-path-row"
+        data-path-kind={typed.kind}
+      >
+        <FolderIcon className="type-icon" />
+        {typed.kind === "directory" ? (
+          <button
+            type="button"
+            className="local-path-action"
+            data-testid="local-path-open"
+            onClick={onOpenFolder}
+          >
+            <span className="local-search-name">
+              <span className="row-title">{S.localSearch.openFolder(typed.path)}</span>
+            </span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="local-path-action"
+              data-testid="local-path-reveal"
+              onClick={onReveal}
+            >
+              <span className="local-search-name">
+                <span className="row-title">{S.localSearch.revealPath(typed.path)}</span>
+              </span>
+            </button>
+            {openable && (
+              <button
+                type="button"
+                className="local-path-open-file"
+                data-testid="local-path-open-file"
+                onClick={onOpenFile}
+              >
+                {S.localSearch.openFile}
+              </button>
+            )}
+          </>
+        )}
+      </article>
+      {error && (
+        <p className="local-path-error" data-testid="local-path-error">{error}</p>
+      )}
+    </>
+  );
+}
+
+function LocalSearchRow({
+  result,
+  onOpen,
+  onReveal
+}: {
+  result: LocalSearchResult;
+  onOpen: (result: LocalSearchResult) => void;
+  onReveal: (result: LocalSearchResult) => void;
+}) {
+  const extension = localResultExtension(result.name, result.kind);
+  const stem = extension ? result.name.slice(0, -extension.length) : result.name;
+  const metadata = [
+    result.displayParent,
+    formatLocalModified(result.modified),
+    result.kind === "directory" || result.size == null ? null : formatPreviewSize(result.size)
+  ].filter((value): value is string => Boolean(value)).join(" · ");
+  const activate = () => onOpen(result);
+  return (
+    <article
+      className="hub-row local-search-row"
+      data-testid={`local-row-${result.resultId}`}
+      data-local-result-id={result.resultId}
+      role="button"
+      tabIndex={0}
+      title={`${result.name}\n${metadata}`}
+      onClick={activate}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activate();
+        }
+      }}
     >
-      <HtmlTypeIcon />
-      <span className="hub-index-copy">
-        <span className="hub-index-title">{row.t}</span>
-        <span className="hub-index-meta">{metadata}</span>
+      {localResultIcon(result)}
+      <span className="local-search-copy">
+        <span className="local-search-name">
+          <span className="row-title">{stem}</span>
+          {extension && <span className="row-ext">{extension}</span>}
+        </span>
+        <span className="local-search-meta">{metadata}</span>
       </span>
-    </button>
+      <span className="row-actions">
+        <button
+          type="button"
+          data-testid={`local-reveal-${result.resultId}`}
+          title={S.action.reveal}
+          aria-label={S.action.reveal}
+          onClick={(event) => {
+            event.stopPropagation();
+            onReveal(result);
+          }}
+        >
+          <FolderIcon className="row-action-icon" />
+        </button>
+      </span>
+    </article>
   );
 }
 
@@ -498,34 +710,45 @@ function AppRow({
   band,
   serviceRule,
   controlsReady,
+  previewDescriptionId,
+  actions = "full",
   onOpen,
   onLater,
   onPin,
+  onReveal,
   onClose
 }: {
   entry: HubEntry;
   band: Band;
   serviceRule: ServiceRule | null;
   controlsReady: boolean;
+  previewDescriptionId?: string;
+  actions?: "full" | "close-set";
   onOpen: (entry: HubEntry, band: Band) => void;
-  onLater: (entry: HubEntry, band: Band) => void;
-  onPin: (entry: HubEntry) => void;
+  onLater?: (entry: HubEntry, band: Band) => void;
+  onPin?: (entry: HubEntry) => void;
+  onReveal: (entry: HubEntry) => void;
   onClose: (entry: HubEntry, band: Band) => void;
 }) {
   const openLabel = band === "open" ? S.action.switchTo : S.action.openNew;
   const extension = rowExtension(entry);
   const laterLabel = band === "later" ? S.action.laterUndo : S.action.later;
   const pinLabel = entry.pinned ? S.action.unpin : S.action.pin;
+  // 「最近」 rows carry their last-open stamp and visit count inline. Close-set
+  // rows are left out: their timestamp is the close moment, not a visit.
+  const meta = band === "recent" && actions === "full" ? rowMeta(entry) : undefined;
+  const rowLabel = `${openLabel}: ${entry.title}${meta ? S.rowMeta.label(meta.stamp, meta.visits) : ""}`;
   return (
     <article
-      className="hub-row"
+      className={meta ? "hub-row has-meta" : "hub-row"}
       data-testid={`row-${band}-${entry.id}`}
       data-entry-id={entry.id}
       data-kind={entry.kind}
       data-service-id={serviceRule?.id ?? "other"}
       role="button"
       tabIndex={0}
-      aria-label={`${openLabel}: ${entry.title}`}
+      aria-label={rowLabel}
+      aria-describedby={previewDescriptionId}
       onClick={() => onOpen(entry, band)}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
@@ -550,10 +773,19 @@ function AppRow({
         <span className="row-title">{entry.title || fileName(entry.path)}</span>
         {extension && <span className="row-ext">{extension}</span>}
       </span>
+      {meta && (
+        <span className="row-meta" data-testid={`meta-${entry.id}`}>
+          <time className="row-meta-stamp" dateTime={meta.dateTime}>{meta.stamp}</time>
+          <span className="row-meta-sep" aria-hidden="true">·</span>
+          <span className="row-meta-visits">{meta.visits}</span>
+        </span>
+      )}
       {controlsReady && <span className="row-actions">
+        {actions !== "close-set" && onLater && (
         <button
           type="button"
           data-testid={`later-${entry.id}`}
+          data-state={band === "later" || entry.later ? "on" : "idle"}
           title={laterLabel}
           aria-label={laterLabel}
           onClick={(event) => {
@@ -561,12 +793,15 @@ function AppRow({
             onLater(entry, band);
           }}
         >
-          🕐
+          <ClockIcon className="row-action-icon" />
         </button>
+        )}
+        {actions !== "close-set" && onPin && (
         <button
           type="button"
           className={`pin-action${entry.pinned ? " is-active" : ""}`}
           data-testid={`pin-${entry.id}`}
+          data-state={entry.pinned ? "on" : "idle"}
           title={pinLabel}
           aria-label={pinLabel}
           aria-pressed={entry.pinned}
@@ -575,11 +810,28 @@ function AppRow({
             onPin(entry);
           }}
         >
-          📌
+          <PinIcon className="row-action-icon" filled={entry.pinned} />
         </button>
+        )}
+        {(entry.kind === "html" || entry.kind === "pdf") && entry.url.startsWith("file:") && (
+          <button
+            type="button"
+            data-testid={`reveal-${entry.id}`}
+            title={S.action.reveal}
+            aria-label={S.action.reveal}
+            onClick={(event) => {
+              event.stopPropagation();
+              onReveal(entry);
+            }}
+          >
+            <FolderIcon className="row-action-icon" />
+          </button>
+        )}
         <button
           type="button"
+          className="icon-danger"
           data-testid={`remove-${entry.id}`}
+          data-state="idle"
           title={S.action.remove}
           aria-label={S.action.remove}
           onClick={(event) => {
@@ -587,7 +839,7 @@ function AppRow({
             onClose(entry, band);
           }}
         >
-          ×
+          <CloseIcon className="row-action-icon" />
         </button>
       </span>}
     </article>
@@ -637,6 +889,11 @@ function splitGroupColumns(groups: HubGroup[], columnCount: number, isCollapsed:
 export function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [index, setIndex] = useState<NewTabIndexEntry[]>([]);
+  const [hubTagDraft, setHubTagDraft] = useState<HubTagChange | null>(null);
+  const [hubTagQueue, setHubTagQueue] = useState(readHubTagQueue);
+  const hubTagQueueRef = useRef(hubTagQueue);
+  const tagRefreshRef = useRef<HubTagQueue | null>(null);
+  const tagWriteRef = useRef(false);
   const [openTabs, setOpenTabs] = useState<HubEntry[]>([]);
   const [fullEntries, setFullEntries] = useState<NewTabIndexEntry[] | null>(null);
   const [bookmarkNodes, setBookmarkNodes] = useState<chrome.bookmarks.BookmarkTreeNode[]>([]);
@@ -644,15 +901,65 @@ export function App() {
   const [query, setQuery] = useState("");
   const [toast, setToast] = useState<ToastState | null>(null);
   const [layout, setLayout] = useState<LayoutState>(readLayoutState);
+  const { includeExcludedHubIndex, hubTree } = layout;
+  // Hub rows are listed without a query in the default "all" view (no service filter) and in the HTML view.
+  const hubBrowseKind = layout.kind === "html" || (layout.kind === "all" && layout.selectedServices.length === 0);
+  const [kindScope, setKindScope] = useState<KindFilter>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [tabstripBusy, setTabstripBusy] = useState(false);
+  const [tabstripState, setTabstripState] = useState<TabstripState>({
+    count: 0,
+    canCollapse: false,
+    canExpand: false,
+    duplicates: 0,
+    closeable: 0
+  });
+  const [closeSets, setCloseSets] = useState<CloseSet[]>([]);
+  // 「今日 / 昨日」 stamps on 「最近」 rows are computed at render time. Force a
+  // render when the local calendar day changes (next midnight, or on returning
+  // to a tab left open overnight) so the wording does not go stale.
+  const [, setDayTick] = useState(0);
+  const dayKeyRef = useRef(localDayKey(Date.now()));
+  useEffect(() => {
+    let timer: number | undefined;
+    const refreshDay = () => {
+      const key = localDayKey(Date.now());
+      if (key === dayKeyRef.current) return;
+      dayKeyRef.current = key;
+      setDayTick((tick) => tick + 1);
+    };
+    const armMidnight = () => {
+      const now = new Date();
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+      timer = window.setTimeout(() => {
+        refreshDay();
+        armMidnight();
+      }, nextMidnight - now.getTime() + 1000);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshDay();
+    };
+    armMidnight();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+  const [expandedCloseSetIds, setExpandedCloseSetIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [hubIndexState, setHubIndexState] = useState<HubIndexState | null>(null);
+  const hubIndexPreviewRef = useRef<HubIndexSnapshot | null>(null);
+  const [localHostState, setLocalHostState] = useState<LocalSearchState>(() => localSearchClient.getState());
+  const [localSearchView, setLocalSearchView] = useState<LocalSearchView>(emptyLocalSearchView);
+  const [localPathError, setLocalPathError] = useState<string | null>(null);
   const [ledgerPaths, setLedgerPaths] = useState<string[]>([]);
   const [columnCount, setColumnCount] = useState(ledgerColumnCount);
   const [controlsReady, setControlsReady] = useState(false);
   const fullLoadRef = useRef<Promise<NewTabIndexEntry[]> | null>(null);
   const hubIndexLoadRef = useRef<Promise<HubIndexState> | null>(null);
+  const localSearchSequenceRef = useRef(0);
+  const localMoreInFlightRef = useRef(false);
   const previewCardRef = useRef<HTMLElement>(null);
   const previewTimerRef = useRef<{ id: number; entryId: string } | null>(null);
   const previewEntriesRef = useRef<HubEntry[]>([]);
@@ -664,7 +971,12 @@ export function App() {
     previewTimerRef.current = null;
   }, []);
 
-  const showPreview = useCallback((entry: HubEntry, serviceRule: ServiceRule | null, target: HTMLElement) => {
+  const showPreview = useCallback((
+    entry: HubEntry,
+    serviceRule: ServiceRule | null,
+    target: HTMLElement,
+    source: "pointer" | "keyboard"
+  ) => {
     clearPreviewTimer();
     if (!target.isConnected) return;
     const rect = target.getBoundingClientRect();
@@ -675,23 +987,45 @@ export function App() {
       Math.max(PREVIEW_EDGE, preferredLeft),
       Math.max(PREVIEW_EDGE, window.innerWidth - PREVIEW_WIDTH - PREVIEW_EDGE)
     );
-    setPreview({ entry, serviceRule, target, anchorTop: rect.top, left, top: Math.max(PREVIEW_EDGE, rect.top) });
+    setPreview({
+      entry,
+      serviceRule,
+      target,
+      anchorTop: rect.top,
+      left,
+      top: Math.max(PREVIEW_EDGE, rect.top),
+      source
+    });
     if (entry.kind === "html") {
-      void import("./preview")
-        .then(({ getHtmlPreview }) => getHtmlPreview(entry.id, entry.url))
+      void getHtmlPreview(entry.id, entry.url)
         .then((html) => {
           setPreview((current) => current?.entry.id === entry.id ? { ...current, html } : current);
         });
+      const hubIndexId = fileName(entry.path).match(/__([0-9a-f]{12})\.html$/i)?.[1];
+      if (hubIndexId) {
+        void import("./hubindex")
+          .then(async (api) => {
+            const stored = await chrome.storage.local.get([api.HUB_INDEX_CACHE_KEY, api.HUB_INDEX_SETTINGS_KEY]);
+            return api.findHubIndexRowById(
+              stored[api.HUB_INDEX_CACHE_KEY],
+              hubIndexId,
+              stored[api.HUB_INDEX_SETTINGS_KEY]
+            ) ?? api.findHubIndexRowById(hubIndexPreviewRef.current, hubIndexId, stored[api.HUB_INDEX_SETTINGS_KEY]);
+          })
+          .catch(() => null)
+          .then((hubRow) => {
+            setPreview((current) => current?.entry.id === entry.id ? { ...current, hubRow } : current);
+          });
+      }
     }
   }, [clearPreviewTimer]);
 
   const schedulePreview = useCallback((entry: HubEntry, serviceRule: ServiceRule | null, target: HTMLElement) => {
     clearPreviewTimer();
-    if (entry.kind === "html") void import("./preview");
     const id = window.setTimeout(() => {
       previewTimerRef.current = null;
       if (!target.isConnected || !target.matches(":hover")) return;
-      showPreview(entry, serviceRule, target);
+      showPreview(entry, serviceRule, target, "pointer");
     }, PREVIEW_HOVER_DELAY_MS);
     previewTimerRef.current = { id, entryId: entry.id };
   }, [clearPreviewTimer, showPreview]);
@@ -704,7 +1038,9 @@ export function App() {
 
   useLayoutEffect(() => {
     if (!preview || !previewCardRef.current) return;
-    const height = previewCardRef.current.getBoundingClientRect().height;
+    const card = previewCardRef.current;
+    card.classList.toggle("is-overflowing", card.scrollHeight > card.clientHeight);
+    const height = card.getBoundingClientRect().height;
     const maxTop = Math.max(PREVIEW_EDGE, window.innerHeight - height - PREVIEW_EDGE);
     const top = Math.min(Math.max(PREVIEW_EDGE, preview.anchorTop), maxTop);
     if (top === preview.top) return;
@@ -716,21 +1052,28 @@ export function App() {
   useEffect(() => {
     if (!previewEntryId || !previewTarget) return;
     const hide = () => setPreview((current) => current?.entry.id === previewEntryId ? null : current);
+    const hideOnScroll = () => hide();
     const hideIfDetached = () => {
       if (!previewTarget.isConnected) hide();
     };
     const observer = new MutationObserver(hideIfDetached);
     observer.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("resize", hide);
-    window.addEventListener("scroll", hide, true);
+    window.addEventListener("scroll", hideOnScroll, true);
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", hide);
-      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("scroll", hideOnScroll, true);
     };
   }, [previewEntryId, previewTarget]);
 
-  useEffect(() => () => clearPreviewTimer(), [clearPreviewTimer]);
+  useEffect(() => () => {
+    clearPreviewTimer();
+  }, [clearPreviewTimer]);
+
+  useEffect(() => {
+    void initializePreviewCache();
+  }, []);
 
   useEffect(() => {
     const id = window.setTimeout(() => setControlsReady(true), 500);
@@ -746,22 +1089,12 @@ export function App() {
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  const loadIndex = useCallback(async (fallbackEntries?: ReportEntry[]) => {
-    let next = await getNewTabIndex();
-    if (!next) {
-      const entries = fallbackEntries ?? await getLedgerEntriesOnly();
-      next = buildNewTabIndex(entries);
-      await chrome.storage.local.set({ [NEW_TAB_INDEX_KEY]: next });
-    }
-    setIndex(next);
-  }, []);
-
   const loadFullEntries = useCallback(async (): Promise<NewTabIndexEntry[]> => {
     if (fullLoadRef.current) return fullLoadRef.current;
     fullLoadRef.current = getLedgerEntriesOnly()
       .then((entries) => {
         setLedgerPaths(entries.map((entry) => entry.path));
-        return entries.filter((entry) => !entry.archived).map(compact);
+        return entries.filter((entry) => !entry.archived).map(toNewTabIndexEntry);
       })
       .then((entries) => {
         setFullEntries(entries);
@@ -831,6 +1164,82 @@ export function App() {
     [readTabs]
   );
 
+  const refreshTabstripState = useCallback(async () => {
+    const hubTab = await chrome.tabs.getCurrent();
+    if (hubTab?.id == null || hubTab.windowId == null) return;
+    const [tabs, groups] = await Promise.all([
+      chrome.tabs.query({ windowId: hubTab.windowId }),
+      chrome.tabGroups.query({ windowId: hubTab.windowId })
+    ]);
+    const groupsById = new Map(groups.map((group) => [group.id, group]));
+    const ownedGroupIds = new Set(
+      groups.filter((group) => parseHubGroupTitle(group.title) != null).map((group) => group.id)
+    );
+    const duplicatePlan = planDuplicateClose(
+      tabs.flatMap((tab) =>
+        tab.id == null || !tab.url
+          ? []
+          : [{
+              id: tab.id,
+              url: tab.url,
+              pendingUrl: tab.pendingUrl,
+              active: tab.active,
+              pinned: tab.pinned,
+              audible: tab.audible,
+              windowId: tab.windowId,
+              groupId: tab.groupId,
+              lastAccessed: tab.lastAccessed
+            }]
+      ),
+      { hubTabId: hubTab.id, ownedGroupIds, editingByTabId: new Map(), kindScope }
+    );
+    const duplicateCandidateIds = new Set<number>();
+    for (const group of duplicatePlan) {
+      for (const tab of group.close) duplicateCandidateIds.add(tab.id);
+      const hasKnownProtection = group.protectedTabs.some(({ reason }) => reason !== "editing-unknown");
+      for (const { tab, reason } of group.protectedTabs) {
+        if (reason === "editing-unknown" && (hasKnownProtection || tab.id !== group.keep.id)) {
+          duplicateCandidateIds.add(tab.id);
+        }
+      }
+    }
+    const scopedTabs = tabs.filter((tab) => {
+      const kind = classifyKind(tab.url);
+      return tab.id !== hubTab.id && !tab.pinned && kind != null && (kindScope === "all" || kind === kindScope);
+    });
+    const canExpand = groups.some((group) => {
+      const kind = parseHubGroupTitle(group.title);
+      return group.collapsed && kind != null && (kindScope === "all" || kind === kindScope);
+    });
+    const closeAllPlan = planCloseAll(
+      tabs.flatMap((tab) =>
+        tab.id == null || !tab.url
+          ? []
+          : [{
+              id: tab.id,
+              url: tab.url,
+              pendingUrl: tab.pendingUrl,
+              active: tab.active,
+              pinned: tab.pinned,
+              audible: tab.audible,
+              windowId: tab.windowId,
+              groupId: tab.groupId,
+              lastAccessed: tab.lastAccessed
+            }]
+      ),
+      { hubTabId: hubTab.id, ownedGroupIds, editingByTabId: new Map(), kindScope }
+    );
+    const closeable = closeAllPlan.close.length
+      + closeAllPlan.protectedTabs.filter(({ reason }) => reason === "editing-unknown").length;
+    setTabstripState({
+      count: scopedTabs.length,
+      canCollapse: scopedTabs.some((tab) => !groupsById.get(tab.groupId)?.collapsed),
+      canExpand,
+      duplicates: duplicateCandidateIds.size,
+      closeable
+    });
+  }, [kindScope]);
+
   useEffect(() => {
     document.title = S.documentTitle;
     let cancelled = false;
@@ -840,22 +1249,22 @@ export function App() {
       const needsMigration = bootstrap.schemaVersion !== 3 || !bootstrap.serviceRules;
       const schemaPromise = needsMigration ? ensureSchemaV3() : Promise.resolve();
       const currentRules: ServiceRulesStore = bootstrap.serviceRules ?? await schemaPromise.then(() => getServiceRules());
-      await Promise.all([
-        schemaPromise,
-        bootstrap.index ? Promise.resolve() : schemaPromise.then(() => loadIndex())
-      ]);
-      if (bootstrap.schemaVersion !== 3) await loadIndex();
+      await schemaPromise;
       if (cancelled) return;
-      const [initialTabs, initialBookmarks] = await Promise.all([
+      const [initialTabs, initialBookmarks, initialIndex] = await Promise.all([
         readTabs(bootstrap.settings, currentRules.rules),
-        bookmarksPromise
+        bookmarksPromise,
+        !needsMigration && bootstrap.index ? bootstrap.index : readOrRebuildNewTabIndex()
       ]);
       if (cancelled) return;
       setSettings(bootstrap.settings);
+      setKindScope(bootstrap.kindScope);
       setServiceRules(currentRules);
-      if (bootstrap.index) setIndex(bootstrap.index);
+      setIndex(initialIndex);
       setOpenTabs(initialTabs);
       setBookmarkNodes(initialBookmarks);
+      await pruneCloseSets();
+      if (!cancelled) setCloseSets(await listCloseSets());
       await new Promise<void>((resolve) => window.setTimeout(resolve, LEDGER_MAINTENANCE_DELAY_MS));
       if (cancelled) return;
       const entries = await getLedgerEntriesOnly();
@@ -865,33 +1274,55 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [loadIndex, readBookmarks, readTabs]);
+  }, [readBookmarks, readTabs]);
 
   useEffect(() => {
     if (!settings) return;
     const storageHandler = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area === "local" && changes[NEW_TAB_INDEX_KEY]) {
         setFullEntries(null);
-        void loadIndex();
+        void readOrRebuildNewTabIndex().then(setIndex);
       }
       if (area === "local" && changes[SERVICE_RULES_KEY]?.newValue) {
         setServiceRules(changes[SERVICE_RULES_KEY].newValue as ServiceRulesStore);
       }
+      if (area === "local" && changes[SETTINGS_STORAGE_KEY]?.newValue) {
+        const next = changes[SETTINGS_STORAGE_KEY].newValue as { kindScope?: unknown };
+        setKindScope(KIND_FILTERS.includes(next.kindScope as KindFilter) ? next.kindScope as KindFilter : "all");
+      }
+      if (area === "local" && Object.keys(changes).some((key) => key.startsWith(CLOSESET_PREFIX))) {
+        void listCloseSets().then(setCloseSets);
+      }
+    };
+    let tabstripRefreshTimer: number | null = null;
+    const scheduleTabstripRefresh = () => {
+      if (tabstripRefreshTimer != null) window.clearTimeout(tabstripRefreshTimer);
+      tabstripRefreshTimer = window.setTimeout(() => {
+        tabstripRefreshTimer = null;
+        void refreshTabstripState();
+      }, 200);
     };
     const tabHandler = () => {
       if (serviceRules) void loadTabs(settings, serviceRules.rules);
+      scheduleTabstripRefresh();
     };
+    void refreshTabstripState();
     chrome.storage.onChanged.addListener(storageHandler);
     chrome.tabs.onCreated.addListener(tabHandler);
     chrome.tabs.onRemoved.addListener(tabHandler);
     chrome.tabs.onUpdated.addListener(tabHandler);
+    chrome.tabs.onAttached.addListener(tabHandler);
+    chrome.tabs.onDetached.addListener(tabHandler);
     return () => {
+      if (tabstripRefreshTimer != null) window.clearTimeout(tabstripRefreshTimer);
       chrome.storage.onChanged.removeListener(storageHandler);
       chrome.tabs.onCreated.removeListener(tabHandler);
       chrome.tabs.onRemoved.removeListener(tabHandler);
       chrome.tabs.onUpdated.removeListener(tabHandler);
+      chrome.tabs.onAttached.removeListener(tabHandler);
+      chrome.tabs.onDetached.removeListener(tabHandler);
     };
-  }, [loadIndex, loadTabs, serviceRules, settings]);
+  }, [loadTabs, refreshTabstripState, serviceRules, settings]);
 
   useEffect(() => {
     const refreshBookmarks = () => void loadBookmarks();
@@ -907,19 +1338,144 @@ export function App() {
     };
   }, [loadBookmarks]);
 
+  useEffect(() => localSearchClient.onStateChange(setLocalHostState), []);
+
   useEffect(() => {
-    if (!query.trim() || fullEntries) return;
+    if (!toast?.durationMs) return;
+    const timer = window.setTimeout(() => setToast(null), toast.durationMs);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Browsing the HTML view lists hub rows without a query, so it needs the same data as a search.
+  useEffect(() => {
+    if ((!query.trim() && !hubBrowseKind) || fullEntries) return;
     void loadFullEntries();
-  }, [fullEntries, loadFullEntries, query]);
+  }, [fullEntries, hubBrowseKind, loadFullEntries, query]);
 
   useEffect(() => {
-    if (!query.trim()) return;
+    if (!query.trim() && !hubBrowseKind) return;
     void ensureHubIndex();
-  }, [ensureHubIndex, query]);
+  }, [ensureHubIndex, hubBrowseKind, query]);
 
   useEffect(() => {
-    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    setLocalPathError(null);
+  }, [query]);
+
+  useEffect(() => {
+    const normalized = normalizeLocalSearchQuery(query);
+    const sequence = ++localSearchSequenceRef.current;
+    if (!normalized) {
+      localSearchClient.cancelInflight();
+      localMoreInFlightRef.current = false;
+      setLocalSearchView(emptyLocalSearchView());
+      return;
+    }
+    localMoreInFlightRef.current = false;
+
+    setLocalSearchView({
+      ...emptyLocalSearchView(normalized),
+      status: "loading"
+    });
+    let launched = false;
+    const timer = window.setTimeout(() => {
+      launched = true;
+      void Promise.allSettled([
+        localSearchClient.search(normalized, 20),
+        localSearchClient.count(normalized)
+      ]).then(([searchOutcome, countOutcome]) => {
+        if (localSearchSequenceRef.current !== sequence) return;
+        if (searchOutcome.status === "rejected") {
+          const failureState = searchOutcome.reason instanceof LocalSearchClientError
+            ? searchOutcome.reason.state
+            : localSearchClient.getState();
+          if (isCancelledLocalSearch(failureState)) return;
+          setLocalSearchView({
+            ...emptyLocalSearchView(normalized),
+            status: failureState === "config-missing" ? "config-missing" : "error",
+            errorState: failureState
+          });
+          return;
+        }
+
+        const searchResponse = searchOutcome.value;
+        if (!searchResponse.ok) {
+          const failureState = searchResponse.state ?? "error";
+          if (isCancelledLocalSearch(failureState)) return;
+          setLocalSearchView({
+            ...emptyLocalSearchView(normalized),
+            status: failureState === "config-missing" ? "config-missing" : "error",
+            errorState: failureState
+          });
+          return;
+        }
+
+        if (countOutcome.status === "rejected") {
+          const failureState = countOutcome.reason instanceof LocalSearchClientError
+            ? countOutcome.reason.state
+            : localSearchClient.getState();
+          if (isCancelledLocalSearch(failureState)) return;
+          const results = searchResponse.results ?? [];
+          setLocalSearchView({
+            query: normalized,
+            results,
+            total: null,
+            nextCursor: searchResponse.nextCursor ?? null,
+            pages: 1,
+            status: "ready",
+            errorState: null
+          });
+          return;
+        }
+        const countResponse = countOutcome.value;
+        if (!countResponse.ok) {
+          const failureState = countResponse.state ?? "error";
+          if (isCancelledLocalSearch(failureState)) return;
+          const results = searchResponse.results ?? [];
+          setLocalSearchView({
+            query: normalized,
+            results,
+            total: null,
+            nextCursor: searchResponse.nextCursor ?? null,
+            pages: 1,
+            status: "ready",
+            errorState: null
+          });
+          return;
+        }
+        const total = countResponse.total?.kind === "exact"
+          && typeof countResponse.total.value === "number"
+          ? countResponse.total.value
+          : null;
+        setLocalSearchView({
+          query: normalized,
+          results: searchResponse.results ?? [],
+          total,
+          nextCursor: searchResponse.nextCursor ?? null,
+          pages: 1,
+          status: "ready",
+          errorState: null
+        });
+      });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (!launched) return;
+      localSearchClient.cancelInflight();
+    };
+  }, [query]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    } catch {
+      // Keep the in-memory layout usable when local storage is unavailable.
+    }
   }, [layout]);
+
+  useEffect(() => {
+    hubIndexPreviewRef.current = hubIndexState?.snapshot ?? null;
+  }, [hubIndexState]);
 
   const merged = useMemo(() => {
     const base = query.trim() && fullEntries ? fullEntries : index;
@@ -1006,13 +1562,15 @@ export function App() {
   const handlePreviewMouseOut = useCallback((event: ReactMouseEvent<HTMLElement>) => {
     const row = previewRow(event.target);
     if (!row || (event.relatedTarget instanceof Node && row.contains(event.relatedTarget))) return;
-    hidePreview(row.dataset.entryId ?? "", row.contains(document.activeElement));
-  }, [hidePreview, previewRow]);
+    const entryId = row.dataset.entryId ?? "";
+    const keepKeyboard = preview?.source === "keyboard" && preview.entry.id === entryId;
+    hidePreview(entryId, keepKeyboard);
+  }, [hidePreview, preview, previewRow]);
   const handlePreviewFocus = useCallback((event: ReactFocusEvent<HTMLElement>) => {
     const row = previewRow(event.target);
     if (!row || (event.relatedTarget instanceof Node && row.contains(event.relatedTarget))) return;
     const entry = previewEntryForRow(row);
-    if (entry) showPreview(entry, getPreviewRule(entry), row);
+    if (entry) showPreview(entry, getPreviewRule(entry), row, "keyboard");
   }, [getPreviewRule, previewEntryForRow, previewRow, showPreview]);
   const handlePreviewBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
     const row = previewRow(event.target);
@@ -1051,31 +1609,52 @@ export function App() {
     );
   }, [getRuleForEntry, kindFilteredEntries, layout.kind, layout.selectedServices]);
 
-  const hubIndexMatches = useMemo<HubIndexDisplayMatch[]>(() => {
-    const api = hubIndexState?.api;
-    const snapshot = hubIndexState?.snapshot;
-    if (!query.trim() || !fullEntries || !api || !snapshot) return [];
-    const ledgerIdentities = new Set(
-      [...ledgerPaths, ...openTabs.map((entry) => entry.path)]
-        .map((path) => api.hubIndexIdentityFromPath(path))
-        .filter((identity): identity is string => Boolean(identity))
-    );
-    return api.searchHubIndex(snapshot.rows, query)
-      .filter((match) => {
-        const identity = api.hubIndexIdentityFromPath(match.row.p);
-        return !identity || !ledgerIdentities.has(identity);
-      })
-      .map((match) => ({ ...match, url: api.hubIndexRowUrl(match.row, snapshot.sourceUrl) }))
-      .filter((match): match is HubIndexDisplayMatch => typeof match.url === "string");
-  }, [fullEntries, hubIndexState, ledgerPaths, openTabs, query]);
+  const hubIndexApi = hubIndexState?.api;
+  const hubIndexSnapshot = hubIndexState?.snapshot;
+  const hubIndexSourceUrl = hubIndexSnapshot?.sourceUrl;
+  const resolveHubIndexUrl = useCallback((row: HubIndexRow) => {
+    return hubIndexApi && hubIndexSourceUrl ? hubIndexApi.hubIndexRowUrl(row, hubIndexSourceUrl) : null;
+  }, [hubIndexApi, hubIndexSourceUrl]);
+  const hubLedgerIdentities = useMemo(() => {
+    const identities = new Set<string>();
+    if (!hubIndexApi) return identities;
+    for (const path of [...ledgerPaths, ...openTabs.map((entry) => entry.path)]) {
+      const identity = hubIndexApi.hubIndexIdentityFromPath(path);
+      if (identity) identities.add(identity);
+    }
+    return identities;
+  }, [hubIndexApi, ledgerPaths, openTabs]);
 
-  const kindServiceHubMatches = useMemo(() => {
-    if ((layout.kind !== "all" && layout.kind !== "html") || (layout.kind === "all" && layout.selectedServices.length > 0)) return [];
-    return hubIndexMatches;
-  }, [hubIndexMatches, layout.kind, layout.selectedServices.length]);
+  const snapshotRows = hubIndexSnapshot?.rows;
+  const pendingForCatalog = hubTagQueue?.sourceUrl === hubIndexSourceUrl ? hubTagQueue : null;
+  const hubRows = useMemo(() => {
+    if (!snapshotRows) return undefined;
+    const changes = pendingForCatalog?.changes ?? [];
+    return projectHubTagChanges(snapshotRows, hubTagDraft ? [...changes, hubTagDraft] : changes);
+  }, [snapshotRows, pendingForCatalog, hubTagDraft]);
+  const hubBrowseReady = hubBrowseKind && fullEntries !== null;
+  const hubIndexCatalog = useMemo(() => {
+    if (!hubBrowseReady || !hubIndexApi || !hubRows?.length) return null;
+    const recent = hubIndexApi.recentHubIndexRows(hubRows, includeExcludedHubIndex);
+    const matches = hubIndexApi.groupHubIndexMatches(hubRows, recent, includeExcludedHubIndex).flatMap((match) => {
+      const url = resolveHubIndexUrl(match.row);
+      if (!url) return [];
+      return [{ ...match, url, month: hubMonth(match.row), identity: hubIndexApi.hubIndexIdentityFromPath(match.row.p) }];
+    });
+    return buildHubBrowseIndex(matches, hubRows, includeExcludedHubIndex);
+  }, [hubBrowseReady, hubIndexApi, hubRows, includeExcludedHubIndex, resolveHubIndexUrl]);
+
+  const hubSearchIds = useMemo(() => {
+    if (!query.trim() || !hubIndexCatalog || !hubIndexApi || !hubRows) return null;
+    return new Set(hubIndexApi.searchHubIndex(hubRows, query, includeExcludedHubIndex).map(({ row }) => row.i));
+  }, [hubIndexApi, hubIndexCatalog, hubRows, query, includeExcludedHubIndex]);
+
+  const hubIndexMatches = useMemo(() =>
+    hubIndexCatalog ? scopeHubBrowse(hubIndexCatalog, hubSearchIds, hubLedgerIdentities) : [],
+    [hubIndexCatalog, hubSearchIds, hubLedgerIdentities]);
 
   const categoryChips = useMemo(() => {
-    if (!query.trim() && layout.selectedCategories.length === 0) return [];
+    if (!query.trim() && layout.selectedCategories.length === 0 && !hubBrowseKind) return [];
     const counts = new Map<string, number>();
     if (layout.kind !== "web") {
       for (const entry of serviceFilteredEntries) {
@@ -1083,7 +1662,7 @@ export function App() {
         const category = entry.group.trim().normalize("NFC");
         if (category) counts.set(category, (counts.get(category) ?? 0) + 1);
       }
-      for (const match of kindServiceHubMatches) {
+      for (const match of hubIndexMatches) {
         const category = match.row.c;
         if (category) counts.set(category, (counts.get(category) ?? 0) + 1);
       }
@@ -1094,7 +1673,7 @@ export function App() {
     return [...counts]
       .map(([category, count]) => ({ category, count }))
       .sort((left, right) => right.count - left.count || left.category.localeCompare(right.category));
-  }, [kindServiceHubMatches, layout.kind, layout.selectedCategories, query, serviceFilteredEntries]);
+  }, [hubBrowseKind, hubIndexMatches, layout.kind, layout.selectedCategories, query, serviceFilteredEntries]);
 
   const filteredEntries = useMemo(() => {
     if (layout.kind === "web" || layout.selectedCategories.length === 0) return serviceFilteredEntries;
@@ -1102,14 +1681,19 @@ export function App() {
     return serviceFilteredEntries.filter((entry) => selected.has(entry.group.trim().normalize("NFC")));
   }, [layout.kind, layout.selectedCategories, serviceFilteredEntries]);
 
-  const filteredHubIndexMatches = useMemo(() => {
-    if (layout.selectedCategories.length === 0) return kindServiceHubMatches;
+  const hubTreeScope = useMemo(() => {
+    if (!hubIndexCatalog) return null;
     const selected = new Set(layout.selectedCategories);
-    return kindServiceHubMatches.filter((match) => selected.has(match.row.c));
-  }, [kindServiceHubMatches, layout.selectedCategories]);
-
-  const visibleHubIndexMatches = filteredHubIndexMatches.slice(0, 40);
-  const remainingHubIndexMatches = filteredHubIndexMatches.length - visibleHubIndexMatches.length;
+    const candidates = selected.size ? hubIndexMatches.filter(({ row }) => selected.has(row.c)) : hubIndexMatches;
+    return candidates.length === hubIndexCatalog.matches.length ? null : new Set(candidates);
+  }, [hubIndexCatalog, hubIndexMatches, layout.selectedCategories]);
+  const { category: treeCategory, source: treeSource, tags: treeTags, month: treeMonth } = hubTree;
+  const hubIndexBeforeMonth = useMemo(() => hubIndexCatalog
+    ? filterHubTree(hubIndexCatalog, hubTreeScope, { category: treeCategory, source: treeSource, tags: treeTags })
+    : [], [hubIndexCatalog, hubTreeScope, treeCategory, treeSource, treeTags]);
+  const filteredHubIndexMatches = useMemo(() => filterHubMonth(hubIndexBeforeMonth, treeMonth),
+    [hubIndexBeforeMonth, treeMonth]);
+  const showHubIndexBand = hubIndexCatalog !== null;
 
   const rowsByBand = useMemo(
     () => ({
@@ -1224,12 +1808,234 @@ export function App() {
     void togglePinned(entry);
   }, [hidePreview, togglePinned]);
 
+  const showRevealResponse = useCallback((response: LocalSearchResponse, name: string) => {
+    if (response.ok && response.state === "revealed") {
+      setToast({ text: S.toast.revealed(name) });
+      return;
+    }
+    if (response.ok && response.state === "opened") {
+      setToast({ text: S.toast.opened(name) });
+      return;
+    }
+    if (response.state === "denied") {
+      setToast({ text: S.toast.revealDenied });
+      return;
+    }
+    if (response.state === "not-found") {
+      setToast({ text: S.toast.revealMissing });
+      return;
+    }
+    if (response.state === "invalid-request") {
+      setToast({ text: S.toast.pathUnopenable });
+      return;
+    }
+    setToast({ text: S.toast.revealFailed(response.state ?? "error") });
+  }, []);
+
+  const revealTarget = useCallback(async (
+    target: { path: string } | { resultId: string },
+    name: string
+  ) => {
+    try {
+      showRevealResponse(await localSearchClient.reveal(target), name);
+    } catch (error) {
+      const failureState = error instanceof LocalSearchClientError ? error.state : localSearchClient.getState();
+      setToast({
+        text: failureState === "unavailable"
+          ? S.toast.revealUnavailable
+          : S.toast.revealFailed(failureState)
+      });
+    }
+  }, [showRevealResponse]);
+
+  const handleRowReveal = useCallback((entry: HubEntry) => {
+    hidePreview(entry.id, false);
+    const path = fileUrlToWindowsPath(entry.url);
+    if (!path) {
+      setToast({ text: S.toast.revealFailed("invalid-path") });
+      return;
+    }
+    void revealTarget({ path }, entry.title || fileName(entry.path));
+  }, [hidePreview, revealTarget]);
+
+  const revealLocalResult = useCallback(async (result: LocalSearchResult) => {
+    try {
+      const response = await localSearchClient.reveal({ resultId: result.resultId });
+      if (response.state === "unknown-result") {
+        showRevealResponse(
+          await localSearchClient.reveal({ path: localResultWindowsPath(result) }),
+          result.name
+        );
+        return;
+      }
+      showRevealResponse(response, result.name);
+    } catch (error) {
+      const failureState = error instanceof LocalSearchClientError ? error.state : localSearchClient.getState();
+      setToast({
+        text: failureState === "unavailable"
+          ? S.toast.revealUnavailable
+          : S.toast.revealFailed(failureState)
+      });
+    }
+  }, [showRevealResponse]);
+
+  const openLocalResult = useCallback(async (result: LocalSearchResult) => {
+    try {
+      const response = await localSearchClient.open({ resultId: result.resultId });
+      if (response.state === "unknown-result") {
+        showRevealResponse(
+          await localSearchClient.open({ path: localResultWindowsPath(result) }),
+          result.name
+        );
+        return;
+      }
+      showRevealResponse(response, result.name);
+    } catch (error) {
+      const failureState = error instanceof LocalSearchClientError ? error.state : localSearchClient.getState();
+      setToast({
+        text: failureState === "unavailable"
+          ? S.toast.revealUnavailable
+          : S.toast.revealFailed(failureState)
+      });
+    }
+  }, [showRevealResponse]);
+
+  const applyTypedPathResponse = useCallback((response: LocalSearchResponse, name: string) => {
+    if (response.state === "not-found") {
+      setLocalPathError(S.localSearch.pathNotFound);
+      return;
+    }
+    if (response.state === "denied") {
+      setLocalPathError(S.localSearch.pathDenied);
+      return;
+    }
+    setLocalPathError(null);
+    showRevealResponse(response, name);
+  }, [showRevealResponse]);
+
+  const handleTypedPathFailure = useCallback((error: unknown) => {
+    const failureState = error instanceof LocalSearchClientError ? error.state : localSearchClient.getState();
+    if (failureState === "unavailable") {
+      setToast({ text: S.toast.revealUnavailable });
+      return;
+    }
+    if (failureState === "invalid-request") {
+      setToast({ text: S.toast.pathUnopenable });
+      return;
+    }
+    setToast({ text: S.toast.revealFailed(failureState) });
+  }, []);
+
+  const handleTypedPathOpenFolder = useCallback(async (typed: TypedLocalPath) => {
+    try {
+      applyTypedPathResponse(await openTypedPath(localSearchClient, typed.path), typed.path);
+    } catch (error) {
+      handleTypedPathFailure(error);
+    }
+  }, [applyTypedPathResponse, handleTypedPathFailure]);
+
+  const handleTypedPathReveal = useCallback(async (typed: TypedLocalPath) => {
+    try {
+      applyTypedPathResponse(await localSearchClient.reveal({ path: typed.path }), typed.path);
+    } catch (error) {
+      handleTypedPathFailure(error);
+    }
+  }, [applyTypedPathResponse, handleTypedPathFailure]);
+
+  const handleTypedPathOpenFile = useCallback((typed: TypedLocalPath) => {
+    const path = typed.path.replace(/\\/g, "/");
+    void chrome.tabs.create({ url: pathToFileUrl(path), active: true });
+  }, []);
+
+  const handleLocalReveal = useCallback((result: LocalSearchResult) => {
+    void revealLocalResult(result);
+  }, [revealLocalResult]);
+
+  const handleLocalOpen = useCallback((result: LocalSearchResult) => {
+    if (result.kind === "directory" && result.allowedActions.includes("open")) {
+      void openLocalResult(result);
+      return;
+    }
+    if (!localResultOpenable(result)) {
+      void revealLocalResult(result);
+      return;
+    }
+    const path = localResultWindowsPath(result).replace(/\\/g, "/");
+    void chrome.tabs.create({ url: pathToFileUrl(path), active: true });
+  }, [openLocalResult, revealLocalResult]);
+
+  const loadMoreLocalResults = useCallback(async () => {
+    if (localMoreInFlightRef.current) return;
+    const sequence = localSearchSequenceRef.current;
+    const { nextCursor, pages, query: localQuery } = localSearchView;
+    if (!nextCursor || pages >= 5) return;
+    localMoreInFlightRef.current = true;
+    setLocalSearchView((current) => (
+      current.query === localQuery ? { ...current, status: "loading" } : current
+    ));
+    try {
+      const response = await localSearchClient.search(localQuery, 20, nextCursor);
+      if (localSearchSequenceRef.current !== sequence) return;
+      if (!response.ok) {
+        if (isCancelledLocalSearch(response.state)) return;
+        setLocalSearchView((current) => {
+          if (current.query !== localQuery) return current;
+          return {
+            ...current,
+            status: response.state === "config-missing" ? "config-missing" : "error",
+            errorState: response.state ?? "error"
+          };
+        });
+        return;
+      }
+      setLocalSearchView((current) => {
+        if (current.query !== localQuery) return current;
+        const byId = new Map(current.results.map((result) => [result.resultId, result]));
+        for (const result of response.results ?? []) byId.set(result.resultId, result);
+        return {
+          ...current,
+          results: [...byId.values()].slice(0, 100),
+          nextCursor: response.nextCursor ?? null,
+          pages: current.pages + 1,
+          status: "ready",
+          errorState: null
+        };
+      });
+    } catch (error) {
+      const failureState = error instanceof LocalSearchClientError ? error.state : localSearchClient.getState();
+      if (isCancelledLocalSearch(failureState) || localSearchSequenceRef.current !== sequence) return;
+      setLocalSearchView((current) => {
+        if (current.query !== localQuery) return current;
+        return {
+          ...current,
+          status: failureState === "config-missing" ? "config-missing" : "error",
+          errorState: failureState
+        };
+      });
+    } finally {
+      if (localSearchSequenceRef.current === sequence) localMoreInFlightRef.current = false;
+    }
+  }, [localSearchView]);
+
   const handleRowClose = useCallback((entry: HubEntry, band: Band) => {
     hidePreview(entry.id, false);
     void closeEntry(entry, band);
   }, [closeEntry, hidePreview]);
 
   const undoLater = useCallback(async () => {
+    if (toast?.undoCloseSet) {
+      await putCloseSet(toast.undoCloseSet);
+      setCloseSets(await listCloseSets());
+      setToast(null);
+      return;
+    }
+    if (toast?.undoCloseAll) {
+      await chrome.runtime.sendMessage({ type: "undo-close" });
+      if (toast.undoCloseAll.closeSetId) await removeCloseSet(toast.undoCloseAll.closeSetId);
+      setCloseSets(await listCloseSets());
+      setToast(null);
+      return;
+    }
     if (!toast?.undo) return;
     const { entry, ts } = toast.undo;
     await chrome.tabs.create({ url: entry.url });
@@ -1245,7 +2051,10 @@ export function App() {
       if (event.key !== "Enter") return;
       const text = query.trim();
       if (!text) return;
-      let hasMatch = merged.length > 0 || bookmarkMatches.length > 0;
+      let hasMatch = merged.length > 0
+        || bookmarkMatches.length > 0
+        || localSearchView.results.length > 0
+        || localSearchView.status === "loading";
       if (!fullEntries) {
         const needle = text.toLowerCase().normalize("NFC");
         const full = await loadFullEntries();
@@ -1253,17 +2062,29 @@ export function App() {
       }
       const currentHubIndex = await ensureHubIndex();
       if (currentHubIndex.api && currentHubIndex.snapshot) {
-        hasMatch = hasMatch || currentHubIndex.api.searchHubIndex(currentHubIndex.snapshot.rows, text).length > 0;
+        const { api, snapshot } = currentHubIndex;
+        if (!hasMatch) {
+          const matches = api.searchHubIndex(snapshot.rows, text, includeExcludedHubIndex);
+          hasMatch = api.groupHubIndexMatches(snapshot.rows, matches, includeExcludedHubIndex).length > 0;
+        }
       }
       if (!hasMatch) {
         await chrome.search.query({ text, disposition: "CURRENT_TAB" });
       }
     },
-    [bookmarkMatches.length, ensureHubIndex, fullEntries, loadFullEntries, merged.length, openTabs, query]
+    [bookmarkMatches.length, ensureHubIndex, fullEntries, includeExcludedHubIndex, loadFullEntries, localSearchView.results.length, localSearchView.status, merged.length, openTabs, query]
   );
 
   const selectKind = useCallback((kind: KindFilter) => {
     setLayout((current) => ({ ...current, kind }));
+  }, []);
+
+  const selectKindScope = useCallback((nextKindScope: KindFilter) => {
+    setKindScope(nextKindScope);
+    void chrome.storage.local.get(SETTINGS_STORAGE_KEY).then((stored) => {
+      const current = stored[SETTINGS_STORAGE_KEY] as Record<string, unknown> | undefined;
+      return chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: { ...current, kindScope: nextKindScope } });
+    });
   }, []);
 
   const toggleService = useCallback((id: string) => {
@@ -1284,6 +2105,67 @@ export function App() {
     });
   }, []);
 
+  const changeHubTree = useCallback((patch: Partial<HubTreeLayout>) => {
+    setLayout((current) => ({ ...current, hubTree: { ...current.hubTree, ...patch } }));
+  }, []);
+
+  const toggleHubExcluded = useCallback((value: boolean) => {
+    setLayout((current) => ({ ...current, includeExcludedHubIndex: value }));
+  }, []);
+
+  const updateHubTagQueue = useCallback((queue: HubTagQueue | null) => {
+    hubTagQueueRef.current = queue;
+    setHubTagQueue(queue);
+    rememberHubTagQueue(queue);
+  }, []);
+
+  const reconcileHubTagQueue = useCallback(async (status: HubTagStatus) => {
+    if (status.state !== "ready" || status.pending || !pendingForCatalog ||
+        hubTagQueueRef.current !== pendingForCatalog || tagRefreshRef.current || tagWriteRef.current ||
+        !hubIndexApi || !hubIndexSourceUrl) return;
+    tagRefreshRef.current = pendingForCatalog;
+    try {
+      const snapshot = await hubIndexApi.refreshHubIndex(hubIndexSourceUrl);
+      if (!snapshot || hubTagQueueRef.current !== pendingForCatalog || tagWriteRef.current) return;
+      setHubIndexState((current) => current?.snapshot?.sourceUrl === snapshot.sourceUrl
+        ? { ...current, snapshot } : current);
+      updateHubTagQueue(null);
+    } finally {
+      tagRefreshRef.current = null;
+    }
+  }, [hubIndexApi, hubIndexSourceUrl, pendingForCatalog, updateHubTagQueue]);
+
+  const saveHubTags = useCallback(async (change: HubTagChange) => {
+    if (tagWriteRef.current) throw new HubTagError(409);
+    if (!hubIndexApi || !hubIndexSourceUrl) throw new HubTagError(503);
+    tagWriteRef.current = true;
+    setHubTagDraft(change);
+    try {
+      const response = await writeHubTags(change);
+      const persisted = hubTagQueueRef.current;
+      const queued = persisted?.sourceUrl === hubIndexSourceUrl ? persisted.changes : [];
+      if (response.status === 202) {
+        updateHubTagQueue({ sourceUrl: hubIndexSourceUrl, changes: [...queued, { ...change, add: response.add }] });
+        return;
+      }
+      setHubIndexState((current) => {
+        if (current?.snapshot?.sourceUrl !== hubIndexSourceUrl) return current;
+        const snapshot = { ...current.snapshot, rows: confirmHubTagChange(current.snapshot.rows, response.rows) };
+        return { ...current, snapshot };
+      });
+      if (queued.length) {
+        const confirmed = new Set(response.rows.map(({ i }) => i));
+        const rest = queued.map((edit) => ({ ...edit, ids: edit.ids.filter((id) => !confirmed.has(id)) }))
+          .filter(({ ids }) => ids.length > 0);
+        updateHubTagQueue(rest.length ? { sourceUrl: hubIndexSourceUrl, changes: rest } : null);
+      }
+      await hubIndexApi.invalidateHubIndexCache(hubIndexSourceUrl);
+    } finally {
+      setHubTagDraft(null);
+      tagWriteRef.current = false;
+    }
+  }, [hubIndexApi, hubIndexSourceUrl, updateHubTagQueue]);
+
   const toggleBand = useCallback((band: CollapsibleBand) => {
     setLayout((current) => {
       const collapsed = new Set(current.collapsedBands);
@@ -1301,7 +2183,9 @@ export function App() {
     await chrome.tabs.create({ url, active: true });
   }, []);
 
-  const runTabstripAction = useCallback(async (action: "collapse-hub-tabs" | "expand-hub-tabs") => {
+  const runTabstripAction = useCallback(async (
+    action: "collapse-hub-tabs" | "expand-hub-tabs" | "close-duplicate-hub-tabs" | "close-all-hub-tabs"
+  ) => {
     setTabstripBusy(true);
     try {
       const hubTab = await chrome.tabs.getCurrent();
@@ -1310,34 +2194,93 @@ export function App() {
         type: action,
         windowId: hubTab.windowId,
         hubTabId: hubTab.id,
-        kindScope: "all"
+        kindScope
       })) as {
         changed: number;
         skipped: { reason: string; count: number }[];
         failed: { tabId: number; reason: string }[];
+        closeSetId?: string;
+        blankClosed?: number;
       } | {
         ok: false;
         error?: string;
       };
       if ("ok" in result) throw new Error(result.error ?? action);
-      const count = result.changed;
+      if (action === "close-all-hub-tabs" && result.failed.some((item) => item.reason === "closeset-persist-failed")) {
+        setToast({ text: S.tabstrip.closeAllNotSaved });
+        return;
+      }
+      const kindLabel = S.kind[kindScope];
+      const skipped = result.skipped.reduce((sum, item) => sum + item.count, 0);
+      const failed = result.failed.length;
+      const primary = action === "collapse-hub-tabs"
+        ? result.changed > 0
+          ? S.tabstrip.collapsedToast(kindLabel, result.changed)
+          : S.tabstrip.nothingToCollapse(kindLabel)
+        : action === "expand-hub-tabs"
+          ? result.changed > 0
+            ? S.tabstrip.expandedToast(kindLabel, result.changed)
+            : S.tabstrip.nothingToExpand(kindLabel)
+          : action === "close-all-hub-tabs"
+            ? result.changed > 0
+              ? S.tabstrip.closedAllToast(kindLabel, result.changed)
+              : S.tabstrip.nothingToCloseAll(kindLabel)
+            : result.changed > 0
+              ? S.tabstrip.closedDuplicatesToast(kindLabel, result.changed)
+              : S.tabstrip.nothingToCloseDuplicates(kindLabel);
+      const blankNote = result.blankClosed ? S.tabstrip.closedBlankHubs(result.blankClosed) : null;
+      const outcomeNote = skipped > 0 && failed > 0
+        ? S.tabstrip.partialWithFailures(result.changed, skipped, failed)
+        : skipped > 0
+          ? S.tabstrip.partialToast(result.changed, skipped)
+          : failed > 0
+            ? S.tabstrip.failedNote(failed)
+            : null;
       setToast({
-        text:
-          action === "collapse-hub-tabs"
-            ? count > 0
-              ? S.tabstrip.collapsedToast(count)
-              : S.tabstrip.nothingToCollapse
-            : S.tabstrip.expandedToast(count)
+        text: [primary, blankNote, outcomeNote].filter((item): item is string => Boolean(item)).join(" / "),
+        durationMs: action === "close-all-hub-tabs" ? 8000 : undefined,
+        undoCloseAll: action === "close-all-hub-tabs" && result.changed > 0
+          ? { ts: Date.now(), closeSetId: result.closeSetId }
+          : undefined
       });
+      if (action === "close-all-hub-tabs") void pruneCloseSets().then(() => listCloseSets()).then(setCloseSets);
     } catch (error) {
       console.error("Tab strip action failed", error);
     } finally {
       setTabstripBusy(false);
+      void refreshTabstripState();
     }
-  }, []);
+  }, [kindScope, refreshTabstripState]);
+
+  const tabstripScopeLabel = S.kind[kindScope];
+  const tabstripScopeMismatch = layout.kind !== kindScope;
+  const collapseDisabled = tabstripBusy || !tabstripState.canCollapse;
+  const expandDisabled = tabstripBusy || !tabstripState.canExpand;
+  const closeDuplicatesDisabled = tabstripBusy || tabstripState.duplicates === 0;
+  const closeAllDisabled = tabstripBusy || tabstripState.closeable === 0;
+  const collapseTitle = !tabstripState.canCollapse
+    ? S.tabstrip.nothingToCollapse(tabstripScopeLabel)
+    : S.tabstrip.collapseHint(tabstripScopeLabel, tabstripState.count);
+  const expandTitle = !tabstripState.canExpand
+    ? S.tabstrip.nothingToExpand(tabstripScopeLabel)
+    : S.tabstrip.expandHint(tabstripScopeLabel);
+  const closeDuplicatesTitle = S.tabstrip.closeDuplicatesHint(tabstripScopeLabel, tabstripState.duplicates);
+  const closeAllTitle = closeAllDisabled
+    ? S.tabstrip.nothingToCloseAll(tabstripScopeLabel)
+    : S.tabstrip.closeAllHint(tabstripScopeLabel, tabstripState.closeable);
 
   const pinned = merged.filter((entry) => entry.pinned || entry.chromePinned);
   const ledgerCount = (query.trim() && fullEntries ? fullEntries : index).length;
+  const normalizedLocalQuery = normalizeLocalSearchQuery(query);
+  const typedLocalPath = useMemo(() => parseTypedLocalPath(query), [query]);
+  const showLocalSearchBand = normalizedLocalQuery !== null && localHostState !== "unavailable";
+  const remainingLocalResults = localSearchView.total == null
+    ? (localSearchView.nextCursor ? 1 : 0)
+    : Math.max(0, localSearchView.total - localSearchView.results.length);
+  const localSearchTooMany = localSearchView.pages >= 5
+    && localSearchView.nextCursor !== null
+    && remainingLocalResults > 0;
+  const extensionVersion = chrome.runtime.getManifest().version;
 
   const groupRows = useCallback((rows: HubEntry[]): HubGroup[] => {
     const staged = new Map<string, HubGroup>();
@@ -1403,6 +2346,57 @@ export function App() {
     setCollapsedGroups((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key]);
   }, []);
 
+  const visibleCloseSets = useMemo(() => {
+    const needle = query.trim().toLowerCase().normalize("NFC");
+    return closeSets.flatMap((set) => {
+      const remaining = remainingCloseSetItems(set);
+      const items = needle
+        ? remaining.filter((item) => `${item.title}\n${item.url}\n${item.group}`.toLowerCase().normalize("NFC").includes(needle))
+        : remaining;
+      return items.length ? [{ set, items }] : [];
+    });
+  }, [closeSets, query]);
+
+  const hubEntryFromCloseItem = useCallback((set: CloseSet, item: CloseSet["items"][number], index: number): HubEntry => ({
+    id: `cs${set.id}${index}`,
+    url: item.url,
+    path: item.url,
+    key: item.url.toLowerCase(),
+    title: item.title,
+    group: item.group,
+    lastSeenAt: set.at,
+    visitCount: 1,
+    pinned: false,
+    archived: false,
+    kind: item.kind,
+    service: "other",
+    later: false,
+    laterAt: null
+  }), []);
+
+  const refreshCloseSets = useCallback(async () => {
+    setCloseSets(await listCloseSets());
+  }, []);
+
+  const openCloseSetItem = useCallback(async (set: CloseSet, item: CloseSet["items"][number]) => {
+    await chrome.tabs.create({ url: item.url });
+    await markCloseSetUrlsReopened(set.id, [item.url]);
+    await refreshCloseSets();
+  }, [refreshCloseSets]);
+
+  const openAllCloseSet = useCallback(async (set: CloseSet) => {
+    const items = remainingCloseSetItems(set);
+    for (const item of items) await chrome.tabs.create({ url: item.url, active: false });
+    await removeCloseSet(set.id);
+    await refreshCloseSets();
+  }, [refreshCloseSets]);
+
+  const dismissCloseSet = useCallback(async (set: CloseSet) => {
+    setToast({ text: S.toast.closeSetDismissed, undoCloseSet: set });
+    await removeCloseSet(set.id);
+    await refreshCloseSets();
+  }, [refreshCloseSets]);
+
   const closeGroup = useCallback(async (group: HubGroup) => {
     const keys = new Set(group.entries.map((entry) => entry.key));
     const targets = openTabs.filter((entry) => keys.has(entry.key) && entry.tabId != null);
@@ -1411,7 +2405,21 @@ export function App() {
     const snapshot: UndoSnapshot = { urls: targets.map((entry) => entry.url), label: group.name, ts };
     await chrome.storage.local.set({ [UNDO_KEY]: snapshot });
     await chrome.tabs.remove(targets.map((entry) => entry.tabId!));
-    setToast({ text: S.group.closedToast(group.name, targets.length) });
+    const hubTab = await chrome.tabs.getCurrent();
+    let blankClosed = 0;
+    if (hubTab?.id != null) {
+      const blank = await chrome.runtime.sendMessage({
+        type: "close-blank-hub-tabs",
+        windowId: hubTab.windowId,
+        hubTabId: hubTab.id
+      }) as { changed?: number } | { ok: false };
+      if ("changed" in blank && typeof blank.changed === "number") blankClosed = blank.changed;
+    }
+    setToast({
+      text: [S.group.closedToast(group.name, targets.length), blankClosed ? S.tabstrip.closedBlankHubs(blankClosed) : null]
+        .filter((item): item is string => Boolean(item))
+        .join(" / ")
+    });
   }, [openTabs]);
 
   const renderLedgerBand = (band: Band) => {
@@ -1423,6 +2431,8 @@ export function App() {
       columnCount,
       (group) => collapsedGroups.includes(`${band}:${group.key}`)
     );
+    const showCloseSets = band === "recent" && visibleCloseSets.length > 0;
+    const searching = Boolean(query.trim());
     return (
       <section
         className="band"
@@ -1444,6 +2454,74 @@ export function App() {
             <span className="band-line" aria-hidden="true" />
           </button>
         </h3>
+        {!collapsed && showCloseSets && (
+          <div className="close-set-list" data-testid="close-set-list">
+            {visibleCloseSets.map(({ set, items }) => {
+              const expanded = searching || expandedCloseSetIds.includes(set.id);
+              const time = formatCloseSetTime(set.at);
+              return (
+                <section
+                  className="close-set-block"
+                  key={set.id}
+                  data-testid={`closeset-${set.id}`}
+                  data-close-set-id={set.id}
+                  data-expanded={expanded ? "true" : "false"}
+                >
+                  <div className="close-set-header">
+                    <button
+                      type="button"
+                      className="close-set-toggle"
+                      data-testid={`closeset-toggle-${set.id}`}
+                      title={expanded ? S.band.collapse : S.band.expand}
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedCloseSetIds((current) => (
+                        current.includes(set.id) ? current.filter((id) => id !== set.id) : [...current, set.id]
+                      ))}
+                    >
+                      <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+                      <span className="close-set-title">
+                        <span aria-hidden="true">🗂</span> {S.closeSet.heading(time, items.length)}
+                      </span>
+                    </button>
+                    <span className="close-set-actions">
+                      <button
+                        type="button"
+                        data-testid={`closeset-open-all-${set.id}`}
+                        onClick={() => void openAllCloseSet(set)}
+                      >
+                        {S.closeSet.openAll}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-danger"
+                        data-testid={`closeset-dismiss-${set.id}`}
+                        onClick={() => void dismissCloseSet(set)}
+                      >
+                        {S.closeSet.dismiss}
+                      </button>
+                    </span>
+                  </div>
+                  {expanded && items.map((item, index) => {
+                    const entry = hubEntryFromCloseItem(set, item, index);
+                    return (
+                      <AppRow
+                        key={`${set.id}-${item.url}-${index}`}
+                        entry={entry}
+                        band="recent"
+                        serviceRule={getRuleForEntry(entry)}
+                        controlsReady={controlsReady}
+                        actions="close-set"
+                        onOpen={() => void openCloseSetItem(set, item)}
+                        onReveal={handleRowReveal}
+                        onClose={() => void markCloseSetUrlsReopened(set.id, [item.url]).then(refreshCloseSets)}
+                      />
+                    );
+                  })}
+                </section>
+              );
+            })}
+          </div>
+        )}
         {!collapsed && rows.length > 0 && (
           <div
             className="band-rows ledger-band-rows"
@@ -1476,13 +2554,14 @@ export function App() {
                       {band === "open" && (
                         <button
                           type="button"
-                          className="group-close-action"
+                          className="group-close-action icon-danger"
                           data-testid={`group-close-${collapseKey}`}
+                          data-state="idle"
                           title={S.group.closeAll}
                           aria-label={S.group.closeAll}
                           onClick={() => void closeGroup(group)}
                         >
-                          ×
+                          <CloseIcon className="row-action-icon" />
                         </button>
                       )}
                     </span>}
@@ -1494,9 +2573,11 @@ export function App() {
                       band={band}
                       serviceRule={getRuleForEntry(entry)}
                       controlsReady={controlsReady}
+                      previewDescriptionId={preview?.entry.id === entry.id ? `preview-card-${entry.id}` : undefined}
                       onOpen={handleRowOpen}
                       onLater={handleRowLater}
                       onPin={handleRowPin}
+                      onReveal={handleRowReveal}
                       onClose={handleRowClose}
                     />
                   ))}
@@ -1530,6 +2611,14 @@ export function App() {
       ].filter((value): value is string => value !== null)
     : [];
   const previewIsRemote = preview ? /^https?:\/\//i.test(preview.entry.url) : false;
+  const previewExtension = preview ? rowExtension(preview.entry) : null;
+  const previewSize = preview?.entry.kind === "html" && preview.html?.bytes !== undefined
+    ? formatPreviewSize(preview.html.bytes)
+    : undefined;
+  const previewHubTags = preview?.entry.kind === "html" ? preview.hubRow?.g.slice(0, 5) ?? [] : [];
+  const previewRemainingHubTags = preview?.entry.kind === "html"
+    ? Math.max(0, (preview.hubRow?.g.length ?? 0) - previewHubTags.length)
+    : 0;
 
   return (
     <main
@@ -1589,24 +2678,81 @@ export function App() {
             <button
               type="button"
               data-testid="tabstrip-collapse"
-              title={S.tabstrip.collapseHint}
-              disabled={tabstripBusy}
+              data-state={collapseDisabled ? "disabled" : "idle"}
+              title={collapseTitle}
+              aria-label={collapseTitle}
+              disabled={collapseDisabled}
               onClick={() => void runTabstripAction("collapse-hub-tabs")}
             >
-              {S.tabstrip.collapse}
+              <CollapseTabsIcon />
             </button>
             <button
               type="button"
+              className="tabstrip-expand"
               data-testid="tabstrip-expand"
-              title={S.tabstrip.expandHint}
-              disabled={tabstripBusy}
+              data-state={expandDisabled ? "disabled" : "idle"}
+              title={expandTitle}
+              aria-label={expandTitle}
+              disabled={expandDisabled}
               onClick={() => void runTabstripAction("expand-hub-tabs")}
             >
-              {S.tabstrip.expand}
+              <ExpandTabsIcon />
             </button>
+            <button
+              type="button"
+              className="icon-danger"
+              data-testid="tabstrip-close-duplicates"
+              data-state={closeDuplicatesDisabled ? "disabled" : "idle"}
+              title={closeDuplicatesTitle}
+              aria-label={closeDuplicatesTitle}
+              disabled={closeDuplicatesDisabled}
+              onClick={() => void runTabstripAction("close-duplicate-hub-tabs")}
+            >
+              <CloseDuplicatesIcon />
+            </button>
+            <button
+              type="button"
+              className="icon-danger"
+              data-testid="tabstrip-close-all"
+              data-state={closeAllDisabled ? "disabled" : "idle"}
+              title={closeAllTitle}
+              aria-label={closeAllTitle}
+              disabled={closeAllDisabled}
+              onClick={() => void runTabstripAction("close-all-hub-tabs")}
+            >
+              <CloseAllIcon className="tabstrip-action-icon" />
+            </button>
+            <div className={`tabstrip-scope${tabstripScopeMismatch ? " is-mismatch" : ""}`}>
+              <label className="tabstrip-scope-control">
+                <span>{S.tabstrip.scopeLabel}</span>
+                <select
+                  data-testid="tabstrip-scope"
+                  value={kindScope}
+                  disabled={tabstripBusy}
+                  title={tabstripScopeMismatch ? S.tabstrip.scopeMismatchHint : undefined}
+                  onChange={(event) => selectKindScope(event.target.value as KindFilter)}
+                >
+                  {KIND_FILTERS.map((kind) => <option key={kind} value={kind}>{S.kind[kind]}</option>)}
+                </select>
+              </label>
+              <span className="tabstrip-scope-count" data-testid="tabstrip-scope-count">
+                {S.tabstrip.scopeCount(tabstripScopeLabel, tabstripState.count)}
+              </span>
+              {tabstripScopeMismatch && (
+                <span className="tabstrip-scope-mismatch" title={S.tabstrip.scopeMismatchHint}>
+                  {S.tabstrip.scopeMismatch(S.kind[layout.kind], tabstripScopeLabel)}
+                </span>
+              )}
+            </div>
           </div>
         </div>
-        {query.trim() && hubIndexState && merged.length === 0 && bookmarkMatches.length === 0 && hubIndexMatches.length === 0 && (
+        {query.trim()
+          && hubIndexState
+          && merged.length === 0
+          && bookmarkMatches.length === 0
+          && hubIndexMatches.length === 0
+          && localSearchView.results.length === 0
+          && localSearchView.status !== "loading" && (
           <p className="search-hint">{S.search.fallbackHint}</p>
         )}
         {(layout.kind === "all" || layout.kind === "web") && serviceChips.length > 0 && (
@@ -1632,7 +2778,7 @@ export function App() {
             })}
           </div>
         )}
-        {(query.trim() || layout.selectedCategories.length > 0) && layout.kind !== "web" && categoryChips.length > 0 && (
+        {categoryChips.length > 0 && (
           <div className="service-chips category-chips" data-testid="category-chips" aria-label={S.category.label}>
             <span className="category-chips-label">{S.category.label}</span>
             {categoryChips.map(({ category, count }) => {
@@ -1666,24 +2812,41 @@ export function App() {
             <section className="pinned-strip" data-testid="pinned-strip">
               <h1 aria-label={S.pinned.heading} title={S.pinned.heading}><span aria-hidden="true">📌</span></h1>
               <div className="pinned-list">
-                {pinned.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    data-pinned-entry-id={entry.id}
-                    onClick={() => void openEntry(entry, entry.tabId != null ? "open" : "recent")}
-                  >
-                    <Favicon url={entry.url} rule={getRuleForEntry(entry)} kind={entry.kind} />
-                    <span>{entry.title}</span>
-                  </button>
-                ))}
+                {pinned.map((entry) => {
+                  const canReveal = (entry.kind === "html" || entry.kind === "pdf") && entry.url.startsWith("file:");
+                  return (
+                    <div className="pinned-item" key={entry.id}>
+                      <button
+                        className="pinned-open"
+                        type="button"
+                        data-pinned-entry-id={entry.id}
+                        onClick={() => void openEntry(entry, entry.tabId != null ? "open" : "recent")}
+                      >
+                        <Favicon url={entry.url} rule={getRuleForEntry(entry)} kind={entry.kind} />
+                        <span>{entry.title}</span>
+                      </button>
+                      {canReveal && (
+                        <button
+                          className="pinned-reveal"
+                          type="button"
+                          data-testid={`pinned-reveal-${entry.id}`}
+                          title={S.action.reveal}
+                          aria-label={S.action.reveal}
+                          onClick={() => handleRowReveal(entry)}
+                        >
+                          <FolderIcon className="row-action-icon" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           )}
         </div>
       )}
 
-      {index.length === 0 && openTabs.length === 0 && !query.trim() ? (
+      {index.length === 0 && openTabs.length === 0 && !query.trim() && visibleCloseSets.length === 0 ? (
         <section className="first-run">
           <span aria-hidden="true">⌁</span>
           <h2>{S.firstRun.heading}</h2>
@@ -1722,7 +2885,7 @@ export function App() {
                 )}
               </section>
             )}
-            {query.trim() && filteredHubIndexMatches.length > 0 && (
+            {showHubIndexBand && (
               <section
                 className="band hub-index-band"
                 data-testid="band-hub-index"
@@ -1737,25 +2900,118 @@ export function App() {
                     onClick={() => toggleBand("hubIndex")}
                   >
                     <span aria-hidden="true">{layout.collapsedBands.includes("hubIndex") ? "▸" : "▾"}</span>
-                    <span><span aria-hidden="true">📚</span> {S.hubIndex.band}</span>
+                    <span><span aria-hidden="true">📚</span> {query.trim() ? S.hubIndex.band : S.hubIndex.recentBand}</span>
                     <span className="band-count" data-testid="band-count-hub-index">{filteredHubIndexMatches.length}</span>
                     <span className="band-line" aria-hidden="true" />
                   </button>
                 </h3>
                 {!layout.collapsedBands.includes("hubIndex") && (
-                  <div className="band-rows" data-testid="band-rows-hub-index">
-                    {visibleHubIndexMatches.map((match) => (
-                      <HubIndexResult key={match.row.i} match={match} onOpen={(url) => void openHubIndexEntry(url)} />
-                    ))}
-                    {remainingHubIndexMatches > 0 && (
-                      <p className="hub-index-more" data-testid="hub-index-more">{S.hubIndex.more(remainingHubIndexMatches)}</p>
+                  <HubBrowser
+                    index={hubIndexCatalog}
+                    scope={hubTreeScope}
+                    beforeMonth={hubIndexBeforeMonth}
+                    matches={filteredHubIndexMatches}
+                    layout={hubTree}
+                    queryKey={JSON.stringify([query, layout.selectedCategories])}
+                    includeExcluded={includeExcludedHubIndex}
+                    labelIcon={<HtmlTypeIcon />}
+                    saving={hubTagDraft !== null}
+                    pending={Boolean(pendingForCatalog?.changes.length)}
+                    previewOpen={preview !== null}
+                    onTagStatus={reconcileHubTagQueue}
+                    onLayout={changeHubTree}
+                    onIncludeExcluded={toggleHubExcluded}
+                    resolveUrl={resolveHubIndexUrl}
+                    onOpen={openHubIndexEntry}
+                    onTagChange={saveHubTags}
+                  />
+                )}
+              </section>
+            )}
+            {showLocalSearchBand && (
+              <section
+                className="band local-search-band"
+                data-testid="band-local-search"
+                data-collapsed={layout.collapsedBands.includes("localSearch") ? "true" : "false"}
+              >
+                <h3>
+                  <button
+                    type="button"
+                    data-testid="band-toggle-local-search"
+                    title={layout.collapsedBands.includes("localSearch") ? S.band.expand : S.band.collapse}
+                    aria-expanded={!layout.collapsedBands.includes("localSearch")}
+                    onClick={() => toggleBand("localSearch")}
+                  >
+                    <span aria-hidden="true">{layout.collapsedBands.includes("localSearch") ? "▸" : "▾"}</span>
+                    <span
+                      className="band-heading"
+                      title={S.localSearch.scopeHint}
+                      data-testid="local-search-scope-hint"
+                    >
+                      <FolderIcon className="band-icon" />
+                      {S.localSearch.band}
+                    </span>
+                    <span className="band-count" data-testid="band-count-local-search">
+                      {localSearchView.total ?? "…"}
+                    </span>
+                    <span className="band-line" aria-hidden="true" />
+                  </button>
+                </h3>
+                {!layout.collapsedBands.includes("localSearch") && (
+                  <div className="band-rows" data-testid="band-rows-local-search">
+                    {typedLocalPath && (
+                      <LocalPathRow
+                        typed={typedLocalPath}
+                        error={localPathError}
+                        onOpenFolder={() => void handleTypedPathOpenFolder(typedLocalPath)}
+                        onReveal={() => void handleTypedPathReveal(typedLocalPath)}
+                        onOpenFile={() => handleTypedPathOpenFile(typedLocalPath)}
+                      />
                     )}
+                    {localSearchView.status === "loading" && localSearchView.results.length === 0 && (
+                      <p className="empty-list">{S.localSearch.loading}</p>
+                    )}
+                    {localSearchView.status === "config-missing" && (
+                      <p className="empty-list">{S.localSearch.needsConfig}</p>
+                    )}
+                    {localSearchView.status === "error" && (
+                      <p className="empty-list">{S.localSearch.error(localSearchView.errorState ?? "error")}</p>
+                    )}
+                    {localSearchView.results.map((result) => (
+                      <LocalSearchRow
+                        key={result.resultId}
+                        result={result}
+                        onOpen={handleLocalOpen}
+                        onReveal={handleLocalReveal}
+                      />
+                    ))}
+                    {localSearchView.status === "ready" && localSearchView.results.length === 0 && (
+                      <p className="empty-list">{S.localSearch.none}</p>
+                    )}
+                    {(localSearchView.status === "ready"
+                      || (localSearchView.status === "loading" && localSearchView.results.length > 0))
+                      && !localSearchTooMany
+                      && localSearchView.nextCursor
+                      && remainingLocalResults > 0 && (
+                      <button
+                        type="button"
+                        className="local-search-more"
+                        data-testid="local-more"
+                        disabled={localSearchView.status === "loading"}
+                        onClick={() => void loadMoreLocalResults()}
+                      >
+                        {S.localSearch.more(remainingLocalResults)}
+                      </button>
+                    )}
+                    {localSearchTooMany && <p className="empty-list">{S.localSearch.tooMany}</p>}
                   </div>
                 )}
               </section>
             )}
             {renderLedgerBand("later")}
-            {filteredEntries.length === 0 && bookmarkMatches.length === 0 && filteredHubIndexMatches.length === 0 && (
+            {filteredEntries.length === 0
+              && bookmarkMatches.length === 0
+              && !showHubIndexBand && (
               <p className="empty-list" data-testid="empty-filtered">
                 {S.empty.filtered(S.kind[layout.kind])}
               </p>
@@ -1766,16 +3022,23 @@ export function App() {
 
       <footer>
         <span>{S.footer.counts(openTabs.length, ledgerCount)}</span>
-        <button
-          type="button"
-          onClick={() => void chrome.tabs.create({ url: chrome.runtime.getURL("src/dashboard/dashboard.html") })}
-        >
-          {S.footer.settings}
-        </button>
+        <span className="footer-actions">
+          <button
+            type="button"
+            onClick={() => void chrome.tabs.create({ url: chrome.runtime.getURL("src/dashboard/dashboard.html") })}
+          >
+            {S.footer.settings}
+          </button>
+          {localHostState === "unavailable" && (
+            <span data-testid="local-search-offline">{S.localSearch.offline}</span>
+          )}
+          <span data-testid="footer-version">v{extensionVersion}</span>
+        </span>
       </footer>
 
       {preview && (
         <aside
+          id={`preview-card-${preview.entry.id}`}
           ref={previewCardRef}
           className="preview-card"
           data-testid="preview-card"
@@ -1783,7 +3046,12 @@ export function App() {
           role="tooltip"
           style={{ left: preview.left, top: preview.top }}
         >
-          <h2 data-testid="preview-title">{preview.entry.title || fileName(preview.entry.path)}</h2>
+          <div className="preview-title-row">
+            <h2 data-testid="preview-title">{preview.entry.title || fileName(preview.entry.path)}</h2>
+            {previewExtension && (
+              <span className="preview-kind" data-testid="preview-kind">{previewExtension}</span>
+            )}
+          </div>
           <div className="preview-meta preview-source" data-testid="preview-source">
             {previewIsRemote ? (
               <>
@@ -1791,21 +3059,43 @@ export function App() {
                   <span className="preview-badge-dot" style={ruleColorStyle(preview.serviceRule)} aria-hidden="true" />
                   {preview.serviceRule?.label ?? S.service.other}
                 </span>
-                <span>{serviceHostname(preview.entry.url) ?? preview.entry.path}</span>
+                <span className="preview-source-location">{serviceHostname(preview.entry.url) ?? preview.entry.path}</span>
               </>
             ) : (
               <>
                 <span className="preview-badge">{preview.entry.group}</span>
-                <span>{parentDir(preview.entry.path)}</span>
+                <span className="preview-source-location">{parentDir(preview.entry.path)}</span>
+                {previewSize && <span className="preview-size" data-testid="preview-size">{previewSize}</span>}
               </>
             )}
           </div>
           <div className="preview-meta" data-testid="preview-activity">{previewStatuses.join(" · ")}</div>
+          {preview.entry.kind === "html" && preview.hubRow?.d && (
+            <p className="preview-hubdesc" data-testid="preview-hubdesc">{preview.hubRow.d}</p>
+          )}
+          {preview.entry.kind === "html" && previewHubTags.length > 0 && (
+            <div className="preview-hubtags" data-testid="preview-hub-tags">
+              {previewHubTags.map((tag, index) => (
+                <span key={`${tag}-${index}`} className="preview-badge preview-hubtag">{tag}</span>
+              ))}
+              {previewRemainingHubTags > 0 && (
+                <span className="preview-badge preview-hubtag">{S.hubIndex.moreTags(previewRemainingHubTags)}</span>
+              )}
+            </div>
+          )}
           {preview.entry.kind === "html" && preview.html?.excerpt && (
             <p className="preview-excerpt" data-testid="preview-excerpt">{preview.html.excerpt}</p>
           )}
+          {preview.entry.kind === "html" && preview.html?.headings?.length && (
+            <div className="preview-toc" data-testid="preview-toc">
+              {S.preview.headingsLead} {preview.html.headings.join(" / ")}
+            </div>
+          )}
           {preview.entry.kind === "html" && previewShapeParts.length > 0 && (
             <div className="preview-shape" data-testid="preview-shape">{previewShapeParts.join(" · ")}</div>
+          )}
+          {preview.entry.kind === "pdf" && (
+            <p className="preview-pdf-note" data-testid="preview-pdf-note">{S.preview.pdfNote}</p>
           )}
         </aside>
       )}
@@ -1813,7 +3103,9 @@ export function App() {
       {toast && (
         <aside className="toast" role="status">
           <span>{toast.text}</span>
-          {toast.undo && <button type="button" onClick={() => void undoLater()}>{S.toast.undo}</button>}
+          {(toast.undo || toast.undoCloseSet || toast.undoCloseAll) && (
+            <button type="button" data-testid="toast-undo" onClick={() => void undoLater()}>{S.toast.undo}</button>
+          )}
         </aside>
       )}
     </main>

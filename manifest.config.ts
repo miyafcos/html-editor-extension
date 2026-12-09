@@ -6,6 +6,9 @@ export default defineManifest({
   name: "HTML Hub — 編集 + レポート管理",
   short_name: "HTML Hub",
   version: pkg.version,
+  // 130: storage.local.getKeys (the newest API the code needs). The bookmark strip's folderType (134)
+  // has a fallback for older Chrome in src/newtab/bookmarkbar.ts, so it does not raise this floor.
+  minimum_chrome_version: "130",
   description: pkg.description,
   icons: {
     "16": "public/icons/icon-16.png",

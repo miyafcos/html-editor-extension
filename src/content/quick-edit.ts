@@ -583,14 +583,23 @@ import { cleanPastedHtml, shouldClean } from "../editor/core/pasteClean";
       const blob = new Blob([html], { type: "text/html;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const safeName = suggested.replace(/[\\/:*?"<>|]/g, "_");
-      chrome.runtime.sendMessage(
-        { type: "download-html", url, filename: safeName },
-        (res: { ok: boolean; error?: string } | undefined) => {
+      // 応答は待たない (保存ダイアログが開いている間も編集面を元に戻す)。
+      // promise 形で受け、service worker に届かない等のエラーも画面に出す。
+      void (async () => {
+        try {
+          const res = (await chrome.runtime.sendMessage({
+            type: "download-html",
+            url,
+            filename: safeName
+          })) as { ok: boolean; error?: string } | undefined;
           if (res?.ok) showToast(shadow, "ダウンロードしました: " + safeName);
           else showToast(shadow, "保存失敗: " + (res?.error ?? "unknown"), true);
+        } catch (e) {
+          showToast(shadow, "保存失敗: " + (e instanceof Error ? e.message : String(e)), true);
+        } finally {
           setTimeout(() => URL.revokeObjectURL(url), 60_000);
         }
-      );
+      })();
     } finally {
       body.contentEditable = prevCE || "true";
       body.style.outline = prevOL || "2px dashed #2563eb";
@@ -670,6 +679,8 @@ import { cleanPastedHtml, shouldClean } from "../editor/core/pasteClean";
     editing = false;
   }
 
+  // 応答はすべて同期で返すので `return true` は要らない (非同期応答の印)。
+  // 知らない type には何も返さず、ほかの onMessage リスナーに任せる。
   chrome.runtime.onMessage.addListener((msg: { type: string }, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return;
     if (msg.type === "quick-edit:toggle") {
@@ -682,6 +693,5 @@ import { cleanPastedHtml, shouldClean } from "../editor/core/pasteClean";
     } else if (msg.type === "quick-edit:status") {
       sendResponse({ ok: true, editing });
     }
-    return true;
   });
 })();

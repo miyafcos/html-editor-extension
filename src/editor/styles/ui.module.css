@@ -665,3 +665,24 @@
   background: #f9fafb;
   border-top: 1px solid #e5e7eb;
 }
+
+.statusAction {
+  margin-left: 12px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.statusAction:hover:not(:disabled) {
+  background: #dbeafe;
+}
+
+.statusAction:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

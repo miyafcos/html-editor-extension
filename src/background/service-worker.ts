@@ -1,6 +1,12 @@
 import { initReportHub } from "./reporthub-sw";
+import { PENDING_MARKER_KEY, clearPendingPages, discardPendingPage, stashPendingPage } from "../editor/core/pendingHtml";
 
 initReportHub();
+
+// 受け取られずにディスクに残ったページ本体を、ブラウザの起動時に捨てる (印の session は起動時に空)。
+chrome.runtime.onStartup.addListener(() => {
+  void clearPendingPages().catch((e) => console.warn("clearPendingPages failed", e));
+});
 
 async function openEditorForTab(tab: chrome.tabs.Tab): Promise<boolean> {
   if (!tab.id) return false;
@@ -22,14 +28,21 @@ async function openEditorForTab(tab: chrome.tabs.Tab): Promise<boolean> {
     } catch {
       /* keep default */
     }
-    await chrome.storage.session.set({
-      pendingHtml: result.html,
-      pendingName: suggestedName,
-      pendingUrl: result.url,
-      pendingTitle: result.title,
-      pendingAt: Date.now()
+    // HTML 本体は IndexedDB へ。storage.session は 10 MB 上限で、大きなページだと set が失敗する。
+    // session には小さな印 (id・名前・URL・題・時刻) だけを置く。
+    const marker = await stashPendingPage({
+      html: result.html,
+      name: suggestedName,
+      url: result.url,
+      title: result.title
     });
-    await chrome.tabs.create({ url: chrome.runtime.getURL("src/editor/editor.html") });
+    try {
+      await chrome.storage.session.set({ [PENDING_MARKER_KEY]: marker });
+      await chrome.tabs.create({ url: chrome.runtime.getURL("src/editor/editor.html") });
+    } catch (e) {
+      await discardPendingPage(marker.id).catch(() => undefined);
+      throw e;
+    }
     return true;
   } catch (e) {
     console.warn("openEditorForTab failed", e);

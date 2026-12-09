@@ -14,7 +14,7 @@ import styles from "../styles/ui.module.css";
 
 interface Props {
   onAttached: (ops: AttachedFrame | null) => void;
-  iframeRef: React.MutableRefObject<HTMLIFrameElement | null>;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
 }
 
 export function EditorFrame({ onAttached, iframeRef }: Props) {

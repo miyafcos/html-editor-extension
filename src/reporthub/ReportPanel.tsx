@@ -289,7 +289,7 @@ export function ReportPanel() {
             <input
               className={css.setInput}
               autoFocus
-              placeholder="セット名 (例: これヤバ赤入れ一式)"
+              placeholder="セット名 (例: 第 1 章の赤入れ一式)"
               value={setName}
               onChange={(e) => setSetName(e.target.value)}
               onKeyDown={(e) => {

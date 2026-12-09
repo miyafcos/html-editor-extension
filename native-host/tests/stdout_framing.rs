@@ -16,7 +16,7 @@ fn hello_stdout_contains_only_one_native_message_frame() {
     .unwrap();
     let stdin = child.stdin.as_mut().unwrap();
     stdin
-        .write_all(&(request.len() as u32).to_le_bytes())
+        .write_all(&(request.len() as u32).to_ne_bytes())
         .unwrap();
     stdin.write_all(&request).unwrap();
     drop(child.stdin.take());
@@ -29,7 +29,7 @@ fn hello_stdout_contains_only_one_native_message_frame() {
         .unwrap();
     assert!(child.wait().unwrap().success());
     assert!(output.len() >= 4);
-    let length = u32::from_le_bytes(output[..4].try_into().unwrap()) as usize;
+    let length = u32::from_ne_bytes(output[..4].try_into().unwrap()) as usize;
     assert_eq!(output.len(), length + 4);
     let response: serde_json::Value = serde_json::from_slice(&output[4..]).unwrap();
     assert_eq!(response["requestId"], "test-hello");

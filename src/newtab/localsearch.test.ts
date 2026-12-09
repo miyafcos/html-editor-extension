@@ -153,7 +153,7 @@ test("a request timeout rejects, disconnects the port, and moves the client to e
 });
 
 const pathCases = [
-  ["Japanese", "file:///C:/資料/弘学館.html", "C:\\資料\\弘学館.html"],
+  ["Japanese", "file:///C:/資料/報告書.html", "C:\\資料\\報告書.html"],
   ["spaces", "file:///C:/My Files/final report.pdf", "C:\\My Files\\final report.pdf"],
   ["percent-encoded spaces", "file:///C:/My%20Files/final%20report.pdf", "C:\\My Files\\final report.pdf"],
   ["hash", "file:///C:/Reports/topic%23one.html", "C:\\Reports\\topic#one.html"],

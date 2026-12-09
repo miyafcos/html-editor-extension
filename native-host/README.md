@@ -37,7 +37,8 @@ configuration, the exact process arguments were:
 !<path:#71:#58:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#115:#115:#104:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#99:#108:#97:#117:#100:#101:#92:#116:#111:#107:#101:#110:#115:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#111:#114:#97:#99:#108:#101:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#65:#112:#112:#68:#97:#116:#97:#92:#82:#111:#97:#109:#105:#110:#103:#92:#77:#105:#99:#114:#111:#115:#111:#102:#116:#92:#67:#114:#121:#112:#116:#111:#92:>
 ```
 
-The exact PowerShell reproduction of the argument-vector measurements was:
+The PowerShell reproduction of the argument-vector measurements was (one
+folder name is withheld; its line keeps the measured count):
 
 ```powershell
 $es = 'C:\Users\miyaz\html-editor-extension\native-host\bin\es.exe'
@@ -45,8 +46,8 @@ $allow = '<path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:
 $deny = '!<path:#71:#58:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#115:#115:#104:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#99:#108:#97:#117:#100:#101:#92:#116:#111:#107:#101:#110:#115:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#46:#111:#114:#97:#99:#108:#101:#92:|path:#67:#58:#92:#85:#115:#101:#114:#115:#92:#109:#105:#121:#97:#122:#92:#65:#112:#112:#68:#97:#116:#97:#92:#82:#111:#97:#109:#105:#110:#103:#92:#77:#105:#99:#114:#111:#115:#111:#102:#116:#92:#67:#114:#121:#112:#116:#111:#92:>'
 & $es -get-result-count $allow $deny '#68:#114:#111:#112:#98:#111:#120:'
 # 214 (Dropbox)
-& $es -get-result-count $allow $deny '#24344:#23398:#39208:'
-# 215 (弘学館)
+& $es -get-result-count $allow $deny '#<n>:#<n>:#<n>:'
+# 215 (a three-kanji folder name)
 & $es -get-result-count $allow $deny '#46:#100:#114:#111:#112:#98:#111:#120:#46:#99:#97:#99:#104:#101:'
 # 2 (.dropbox.cache)
 & $es -get-result-count $allow $deny '#112:#121:#116:#101:#115:#116:#45:#50:#55:#56:#54:'
@@ -96,8 +97,8 @@ offset. The viewport pair was measured at offsets 0, 50, 100, and 200.
 - User text is never an `es.exe` option. Each Unicode scalar is emitted as an
   Everything `#<n>:` literal character form; filename matching is the default,
   and the compiled expression is one final process argument. Real-index
-  measurement on 2026-09-02: `弘学館` and
-  `#24344:#23398:#39208:` returned the same population; legacy `&#<n>:`
+  measurement on 2026-09-02: a three-kanji folder name, plain and in its
+  `#<n>:` form, returned the same population; legacy `&#<n>:`
   returned zero.
 - `es.exe`, `explorer.exe`, and `reg.exe` are launched only by absolute path
   using Rust argument vectors. No shell is used.

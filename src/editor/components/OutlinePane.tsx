@@ -3,7 +3,7 @@ import { useEditorStore } from "../store/editorStore";
 import styles from "../styles/ui.module.css";
 
 interface Props {
-  iframeRef: React.MutableRefObject<HTMLIFrameElement | null>;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
   attached: boolean;
 }
 

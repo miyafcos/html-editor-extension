@@ -1,6 +1,6 @@
 # Privacy Policy — HTML Hub
 
-**Last updated: 2026-12-07**
+**Last updated: 2026-12-09**
 
 ## Summary
 
@@ -10,7 +10,7 @@ The developer operates no backend server, and there are no analytics, no telemet
 
 ## What the extension stores
 
-All data below is written to `chrome.storage.local` on your device and never leaves it:
+All data below is written to the browser's storage on your device (`chrome.storage.local`, and IndexedDB for the last two rows) and never leaves it:
 
 | Data | Why it is stored |
 |---|---|
@@ -18,6 +18,8 @@ All data below is written to `chrome.storage.local` on your device and never lea
 | A short text excerpt and structure summary of those documents | To show a preview in the catalog list |
 | Your grouping rules and display settings | To remember how you want the catalog organized |
 | Saved tab sets | To reopen a group of documents later |
+| References to files you open in the editor (the browser's file handles, not the file contents) | To list and reopen recent files |
+| The HTML of a page you send to the editor with "open this tab's HTML in the editor" | To hand the page to the editor. It is deleted when the editor takes it, and any copy the editor never took is deleted the next time the browser starts |
 
 ## What the extension reads but does not store
 
@@ -69,7 +71,7 @@ Contact: miyazaki.fcos@gmail.com
 
 # プライバシーポリシー — HTML Hub
 
-**最終更新: 2026-12-07**
+**最終更新: 2026-12-09**
 
 ## 要約
 
@@ -79,7 +81,7 @@ HTML Hub は、利用者のデータを収集・送信・販売しません。
 
 ## 保存する情報
 
-以下はすべて端末上の `chrome.storage.local` に書き込まれ、外部に出ることはありません。
+以下はすべて端末上のブラウザ内ストレージ (`chrome.storage.local`。最後の 2 行は IndexedDB) に書き込まれ、外部に出ることはありません。
 
 | 情報 | 保存する理由 |
 |---|---|
@@ -87,6 +89,8 @@ HTML Hub は、利用者のデータを収集・送信・販売しません。
 | それらの文書の短い抜粋と構造の要約 | カタログ一覧にプレビューを表示するため |
 | グループ分けのルールと表示設定 | カタログの整理方法を記憶するため |
 | 保存したタブセット | 文書のまとまりを後でまとめて開き直すため |
+| エディタで開いたファイルの参照 (ブラウザのファイルハンドル。ファイルの中身ではありません) | 最近のファイルの一覧から開き直すため |
+| 「このタブの HTML をエディタで開く」で渡すページの HTML | ページをエディタへ渡すため。エディタが受け取った時点で消し、受け取られなかった物は次にブラウザを起動したときに消します |
 
 ## 読み取るが保存しない情報
 

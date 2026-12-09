@@ -145,7 +145,7 @@ export const SEED_SERVICE_RULES: ServiceRulesStore = {
       id: "internal",
       label: S.service.internal,
       match: {
-        host: ["localhost", "127.0.0.1", "momosta-app.com", "jobcan.jp", "gridy.jp", "daj.co.jp"],
+        host: ["localhost", "127.0.0.1"],
         hostSuffix: ["railway.app", "vercel.app", "ts.net"]
       },
       color: "--svc-internal",

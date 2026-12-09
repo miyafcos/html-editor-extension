@@ -12,7 +12,7 @@ import {
 import styles from "../styles/ui.module.css";
 
 interface Props {
-  iframeRef: React.MutableRefObject<HTMLIFrameElement | null>;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
   active: boolean;
 }
 

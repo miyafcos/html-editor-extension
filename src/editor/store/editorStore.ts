@@ -51,7 +51,7 @@ export interface EditorState {
   reset: () => void;
 }
 
-export const useEditorStore = create<EditorState>((set, get) => ({
+export const useEditorStore = create<EditorState>()((set, get) => ({
   fileHandle: null,
   fileName: null,
   sourceUrl: null,

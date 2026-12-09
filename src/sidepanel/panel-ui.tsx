@@ -48,6 +48,18 @@ export function SidePanel() {
   );
 }
 
+type BackgroundResponse = { ok: boolean; error?: string } | undefined;
+
+// promise 形: service worker に届かない・応答前に閉じたときは reject になるので、
+// 呼び側の try/catch で拾って画面に出す (コールバック形だと runtime.lastError を読み落とす)。
+function sendToBackground(message: { type: string } & Record<string, unknown>): Promise<BackgroundResponse> {
+  return chrome.runtime.sendMessage(message) as Promise<BackgroundResponse>;
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 function EditorPanel() {
   const [status, setStatus] = useState<string>("操作を選んでください。");
   const [busy, setBusy] = useState(false);
@@ -66,28 +78,30 @@ function EditorPanel() {
     void refresh();
   }, [refresh]);
 
-  const editCurrentTab = useCallback(() => {
+  const editCurrentTab = useCallback(async () => {
     setBusy(true);
-    chrome.runtime.sendMessage(
-      { type: "edit-current-tab" },
-      (res: { ok: boolean; error?: string } | undefined) => {
-        setBusy(false);
-        if (res?.ok) setStatus("このタブの HTML をエディタタブで開きました");
-        else setStatus("開けませんでした: " + (res?.error ?? "unknown"));
-      }
-    );
+    try {
+      const res = await sendToBackground({ type: "edit-current-tab" });
+      if (res?.ok) setStatus("このタブの HTML をエディタタブで開きました");
+      else setStatus("開けませんでした: " + (res?.error ?? "unknown"));
+    } catch (e) {
+      setStatus("開けませんでした: " + errorText(e));
+    } finally {
+      setBusy(false);
+    }
   }, []);
 
-  const openEditor = useCallback(() => {
+  const openEditor = useCallback(async () => {
     setBusy(true);
-    chrome.runtime.sendMessage(
-      { type: "open-editor-tab" },
-      (res: { ok: boolean; error?: string } | undefined) => {
-        setBusy(false);
-        if (res?.ok) setStatus("エディタタブを開きました");
-        else setStatus("エディタタブを開けませんでした: " + (res?.error ?? "unknown"));
-      }
-    );
+    try {
+      const res = await sendToBackground({ type: "open-editor-tab" });
+      if (res?.ok) setStatus("エディタタブを開きました");
+      else setStatus("エディタタブを開けませんでした: " + (res?.error ?? "unknown"));
+    } catch (e) {
+      setStatus("エディタタブを開けませんでした: " + errorText(e));
+    } finally {
+      setBusy(false);
+    }
   }, []);
 
   const openRecent = useCallback(
@@ -108,19 +122,20 @@ function EditorPanel() {
     []
   );
 
-  const toggleQuickEdit = useCallback(() => {
+  const toggleQuickEdit = useCallback(async () => {
     setBusy(true);
-    chrome.runtime.sendMessage(
-      { type: "toggle-quick-edit" },
-      (res: { ok: boolean; error?: string } | undefined) => {
-        setBusy(false);
-        if (res?.ok) {
-          setStatus("このタブを編集モードに切り替えました。もう一度押すと解除します。");
-        } else {
-          setStatus("切り替えできません: " + (res?.error ?? "unknown"));
-        }
+    try {
+      const res = await sendToBackground({ type: "toggle-quick-edit" });
+      if (res?.ok) {
+        setStatus("このタブを編集モードに切り替えました。もう一度押すと解除します。");
+      } else {
+        setStatus("切り替えできません: " + (res?.error ?? "unknown"));
       }
-    );
+    } catch (e) {
+      setStatus("切り替えできません: " + errorText(e));
+    } finally {
+      setBusy(false);
+    }
   }, []);
 
   const downloadCurrent = useCallback(async () => {
@@ -145,14 +160,19 @@ function EditorPanel() {
       const blob = new Blob([result.html], { type: "text/html;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const safeTitle = result.title.replace(/[\\/:*?"<>|]/g, "_").trim() || "page";
-      chrome.runtime.sendMessage(
-        { type: "download-html", url, filename: `${safeTitle}.html` },
-        (res: { ok: boolean; error?: string } | undefined) => {
-          if (res?.ok) setStatus(`保存ダイアログを表示しました: ${safeTitle}.html`);
-          else setStatus("保存に失敗しました: " + (res?.error ?? "unknown"));
-          setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        }
-      );
+      try {
+        const res = await sendToBackground({
+          type: "download-html",
+          url,
+          filename: `${safeTitle}.html`
+        });
+        if (res?.ok) setStatus(`保存ダイアログを表示しました: ${safeTitle}.html`);
+        else setStatus("保存に失敗しました: " + (res?.error ?? "unknown"));
+      } catch (e) {
+        setStatus("保存に失敗しました: " + errorText(e));
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
     } catch (e) {
       setStatus("保存できませんでした: " + (e as Error).message);
     } finally {

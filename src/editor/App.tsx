@@ -23,6 +23,11 @@ import {
   verifyPermission,
   type StoredHandle
 } from "./core/handleStore";
+import {
+  PENDING_MARKER_KEY,
+  takePendingPage,
+  type PendingPageMarker
+} from "./core/pendingHtml";
 import type { AttachedFrame } from "./core/frameBridge";
 import type { TemplateDef } from "./templates";
 import styles from "./styles/ui.module.css";
@@ -30,6 +35,7 @@ import styles from "./styles/ui.module.css";
 export function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string>("");
+  const [permissionPrompt, setPermissionPrompt] = useState<{ id: string; name: string } | null>(null);
   const opsRef = useRef<AttachedFrame | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -58,12 +64,19 @@ export function App() {
     }
   }, [setRecent]);
 
+  // interactive=false は押されたボタンの直後ではない経路 (サイドパネルから開いた直後など)。
+  // requestPermission はユーザー操作が要るので呼ばず、granted でなければ needs-permission を返す。
   const loadHandle = useCallback(
-    async (handle: FileSystemFileHandle, name: string) => {
-      const ok = await verifyPermission(handle, true);
+    async (
+      handle: FileSystemFileHandle,
+      name: string,
+      interactive = true
+    ): Promise<"opened" | "needs-permission" | "denied"> => {
+      const ok = await verifyPermission(handle, true, interactive);
       if (!ok) {
+        if (!interactive) return "needs-permission";
         setStatus("ファイルアクセスが許可されませんでした");
-        return;
+        return "denied";
       }
       const file = await handle.getFile();
       const buffer = await file.arrayBuffer();
@@ -73,6 +86,7 @@ export function App() {
       await saveHandle({ name, handle });
       await refreshRecent();
       setStatus(`${name} を開きました`);
+      return "opened";
     },
     [setFile, refreshRecent]
   );
@@ -83,6 +97,8 @@ export function App() {
       const result = await openHtmlFile();
       if (!result) return;
       await loadHandle(result.handle, result.name);
+      // 別の文書に切り替えたので、前の「許可して開く」ボタンは外す (押すと今の文書を差し替えるため)
+      setPermissionPrompt(null);
     } catch (e) {
       setStatus(`開けませんでした: ${(e as Error).message}`);
     } finally {
@@ -90,8 +106,8 @@ export function App() {
     }
   }, [loadHandle]);
 
-  const handleOpenRecent = useCallback(
-    async (id: string) => {
+  const openRecent = useCallback(
+    async (id: string, interactive: boolean) => {
       setBusy(true);
       try {
         const list = await listRecent(50);
@@ -100,13 +116,21 @@ export function App() {
           setStatus("該当の最近ファイルが見つかりません");
           return;
         }
-        await loadHandle(item.handle, item.name);
-        await touchHandle(item.id);
+        const result = await loadHandle(item.handle, item.name, interactive);
+        if (result === "needs-permission") {
+          setPermissionPrompt({ id: item.id, name: item.name });
+          setStatus(`${item.name} を開くには、ファイルへのアクセス許可が必要です`);
+          return;
+        }
+        setPermissionPrompt(null);
+        if (result === "opened") await touchHandle(item.id);
       } catch (e) {
         const msg = (e as Error).message;
-        if (msg.includes("NotFoundError") || msg.includes("not found")) {
+        // 消えたファイルは例外名で判定する (message の文言は Chrome の版で変わる)
+        if ((e as DOMException).name === "NotFoundError" || msg.includes("NotFoundError") || msg.includes("not found")) {
           await removeHandle(id);
           await refreshRecent();
+          setPermissionPrompt(null);
         }
         setStatus(`開けませんでした: ${msg}`);
       } finally {
@@ -116,6 +140,9 @@ export function App() {
     [loadHandle, refreshRecent]
   );
 
+  // エディタ内の「最近」からの操作 = クリック直後なので、そのまま許可を求めてよい
+  const handleOpenRecent = useCallback((id: string) => openRecent(id, true), [openRecent]);
+
   const handleNewFromTemplate = useCallback(
     (tpl: TemplateDef) => {
       try {
@@ -123,6 +150,7 @@ export function App() {
         const { text, bom, newline } = decodeHtml(buffer);
         const split = splitHtml(text, bom, newline);
         setFileFromText({ name: `${tpl.label}.html`, split });
+        setPermissionPrompt(null);
         setStatus(`テンプレ「${tpl.label}」から新規作成しました`);
       } catch (e) {
         setStatus(`テンプレ読込失敗: ${(e as Error).message}`);
@@ -245,41 +273,39 @@ export function App() {
         const recentId = recentData.pendingRecentId as string | undefined;
         if (recentId) {
           await chrome.storage.session.remove(["pendingRecentId"]);
-          await handleOpenRecent(recentId);
+          // タブを開いた直後でクリックの後ではない → 許可ダイアログは出さず、必要ならボタンを出す
+          await openRecent(recentId, false);
           return;
         }
       } catch (e) {
         console.warn("pending recent load failed", e);
       }
       try {
-        const data = await chrome.storage.session.get([
-          "pendingHtml",
-          "pendingName",
-          "pendingUrl"
-        ]);
-        const rawHtml = data.pendingHtml as string | undefined;
-        if (!rawHtml) return;
+        // HTML 本体は IndexedDB、session には印だけ (service-worker.ts の openEditorForTab)。
+        const data = await chrome.storage.session.get([PENDING_MARKER_KEY]);
+        const marker = data[PENDING_MARKER_KEY] as PendingPageMarker | undefined;
+        if (!marker) return;
+        await chrome.storage.session.remove([PENDING_MARKER_KEY]);
+        const rawHtml = await takePendingPage(marker.id);
+        if (!rawHtml) {
+          setStatus("表示中のページを受け取れませんでした。元のタブでもう一度「エディタで開く」を押してください");
+          return;
+        }
         const buffer = new TextEncoder().encode(rawHtml).buffer as ArrayBuffer;
         const { text, bom, newline } = decodeHtml(buffer);
         const split = splitHtml(text, bom, newline);
         setFileFromText({
-          name: (data.pendingName as string) ?? "page.html",
+          name: marker.name || "page.html",
           split,
-          sourceUrl: data.pendingUrl as string | undefined
+          sourceUrl: marker.url
         });
-        await chrome.storage.session.remove([
-          "pendingHtml",
-          "pendingName",
-          "pendingUrl",
-          "pendingTitle",
-          "pendingAt"
-        ]);
-        setStatus(`表示中のページを読み込みました: ${data.pendingName ?? "page.html"}`);
+        setPermissionPrompt(null);
+        setStatus(`表示中のページを読み込みました: ${marker.name || "page.html"}`);
       } catch (e) {
         console.warn("pending session load failed", e);
       }
     })();
-  }, [setFileFromText, handleOpenRecent]);
+  }, [setFileFromText, openRecent]);
 
   return (
     <div className={styles.app}>
@@ -315,6 +341,16 @@ export function App() {
       </div>
       <footer className={`${styles.status} ${styles.statusArea}`}>
         {status || "Ctrl+S 保存 / Ctrl+F 検索 / Tab でセル移動"}
+        {permissionPrompt && (
+          <button
+            type="button"
+            className={styles.statusAction}
+            disabled={busy}
+            onClick={() => void handleOpenRecent(permissionPrompt.id)}
+          >
+            許可して開く: {permissionPrompt.name}
+          </button>
+        )}
       </footer>
     </div>
   );

@@ -41,7 +41,8 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError
             n => read += n,
         }
     }
-    let length = u32::from_le_bytes(header) as usize;
+    // native byte order (Chrome native messaging)
+    let length = u32::from_ne_bytes(header) as usize;
     if length > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge);
     }
@@ -61,7 +62,7 @@ pub fn write_frame<W: Write>(writer: &mut W, value: &Value) -> Result<(), FrameE
     if encoded.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge);
     }
-    writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
+    writer.write_all(&(encoded.len() as u32).to_ne_bytes())?;
     writer.write_all(&encoded)?;
     writer.flush()?;
     Ok(())
@@ -200,8 +201,8 @@ pub fn compile_literal_query(input: &str) -> Option<String> {
     let truncated: String = input.chars().take(512).collect();
     let tokens: Vec<String> = truncated
         .split_whitespace()
-        // Real es.exe measurement (2026-09-02): 弘学館 matched the same population
-        // plain and as #24344:#23398:#39208:, while legacy &#<n>: returned 0.
+        // Real es.exe measurement (2026-09-02): a three-kanji folder name matched the
+        // same population plain and in its #<n>: form, while legacy &#<n>: returned 0.
         .map(compile_everything_literal)
         .collect();
     (!tokens.is_empty()).then(|| tokens.join(" "))
@@ -1068,7 +1069,7 @@ mod tests {
 
     #[test]
     fn frame_rejects_oversized_input() {
-        let mut bytes = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes().to_vec();
+        let mut bytes = ((MAX_FRAME_BYTES + 1) as u32).to_ne_bytes().to_vec();
         bytes.extend([0_u8; 2]);
         assert_eq!(
             read_frame(&mut Cursor::new(bytes)),
@@ -1102,8 +1103,8 @@ mod tests {
 
     #[test]
     fn literal_query_is_and_and_is_truncated() {
-        let compiled = compile_literal_query("弘学館 R9").unwrap();
-        assert_eq!(compiled, "#24344:#23398:#39208: #82:#57:");
+        let compiled = compile_literal_query("報告書 R9").unwrap();
+        assert_eq!(compiled, "#22577:#21578:#26360: #82:#57:");
         assert!(compiled.contains(' '));
         assert!(
             compile_literal_query(&"x".repeat(513))
@@ -1161,7 +1162,7 @@ mod tests {
 
     #[test]
     fn count_arguments_have_only_scope_and_query() {
-        let query = compile_literal_query("弘学館").unwrap();
+        let query = compile_literal_query("報告書").unwrap();
         let scope = engine_scope_arguments(&test_config());
         assert_eq!(
             engine_arguments(&test_config(), query.clone(), 50, 123, true, None),

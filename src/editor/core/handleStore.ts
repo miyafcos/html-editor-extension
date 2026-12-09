@@ -77,13 +77,21 @@ interface HandleWithPermission {
   requestPermission(desc: PermissionDesc): Promise<PermissionState>;
 }
 
+/**
+ * 権限を確かめる。request=false は queryPermission だけ (許可ダイアログを出さない)。
+ * requestPermission は直前のクリックなどのユーザー操作が要る (無いと SecurityError) ので、
+ * ユーザー操作なしで開く経路 (サイドパネルの「最近のファイル」) は request=false で呼び、
+ * granted でなければ「許可して開く」ボタンを出して、押されたときに request=true で呼ぶ。
+ */
 export async function verifyPermission(
   handle: FileSystemFileHandle,
-  write: boolean
+  write: boolean,
+  request = true
 ): Promise<boolean> {
   const desc: PermissionDesc = { mode: write ? "readwrite" : "read" };
   const h = handle as unknown as HandleWithPermission;
   if ((await h.queryPermission(desc)) === "granted") return true;
+  if (!request) return false;
   if ((await h.requestPermission(desc)) === "granted") return true;
   return false;
 }

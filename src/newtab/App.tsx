@@ -67,6 +67,7 @@ import {
 import { getHtmlPreview, initializePreviewCache, type HtmlPreviewData } from "./preview";
 import type { HubIndexRow, HubIndexSnapshot } from "./hubindex";
 import { HubBrowser } from "./HubBrowser";
+import { bookmarkBarChildren } from "./bookmarkbar";
 import { buildHubBrowseIndex, filterHubMonth, filterHubTree, hubMonth, readHubTreeLayout, scopeHubBrowse, type HubTreeLayout } from "./hubtree";
 import {
   confirmHubTagChange, HubTagError, projectHubTagChanges, readHubTagQueue, rememberHubTagQueue, writeHubTags,
@@ -344,12 +345,6 @@ function Favicon({ url, rule, kind }: { url: string; rule: ServiceRule | null; k
 function rowExtension(entry: HubEntry): string | null {
   if (entry.kind !== "html" && entry.kind !== "pdf") return null;
   return entry.path.match(/\.(?:html?|pdf)$/i)?.[0].toLowerCase() ?? null;
-}
-
-function bookmarkBarChildren(tree: chrome.bookmarks.BookmarkTreeNode[]): chrome.bookmarks.BookmarkTreeNode[] {
-  const rootChildren = tree[0]?.children ?? [];
-  const bookmarkBar = rootChildren.find((node) => node.id === "1") ?? rootChildren.find((node) => !node.url);
-  return bookmarkBar?.children ?? [];
 }
 
 function flattenBookmarks(nodes: chrome.bookmarks.BookmarkTreeNode[]): chrome.bookmarks.BookmarkTreeNode[] {

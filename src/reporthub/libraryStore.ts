@@ -59,7 +59,7 @@ function toDict(list: ReportEntry[]): Record<string, ReportEntry> {
   return entries;
 }
 
-export const useLibraryStore = create<LibraryState>((set, get) => ({
+export const useLibraryStore = create<LibraryState>()((set, get) => ({
   entries: {},
   settings: DEFAULT_SETTINGS,
   loaded: false,

@@ -1,5 +1,5 @@
 import { S } from "../newtab/strings";
-import type { CloseSet, CloseSetItem, Settings, TabSet, UndoSnapshot } from "./types";
+import type { CloseSet, CloseSetItem, Settings, TabGroupColor, TabSet, UndoSnapshot } from "./types";
 import { FALLBACK_GROUP } from "./types";
 import type { NormalizedFile } from "./url";
 import { inferGroup, isTargetFile, normalizeFileUrl } from "./url";
@@ -330,11 +330,17 @@ async function groupTabIds(
   );
 }
 
+/** chrome.tabs.group needs a non-empty list; callers check the length first. */
+function nonEmptyTabIds(tabIds: number[]): [number, ...number[]] {
+  if (!tabIds.length) throw new Error("no tabs to group");
+  return tabIds as [number, ...number[]];
+}
+
 async function groupTabIdsByLabel(
   tabIds: number[],
   windowId: number,
   title: string,
-  color: chrome.tabGroups.ColorEnum,
+  color: TabGroupColor,
   collapse: boolean
 ): Promise<void> {
   if (!tabIds.length) return;
@@ -342,11 +348,11 @@ async function groupTabIdsByLabel(
   let groupId: number;
   if (existing.length) {
     groupId = existing[0].id;
-    await chrome.tabs.group({ tabIds, groupId });
+    await chrome.tabs.group({ tabIds: nonEmptyTabIds(tabIds), groupId });
     await chrome.tabGroups.update(groupId, { title, color });
   } else {
     groupId = await chrome.tabs.group({
-      tabIds,
+      tabIds: nonEmptyTabIds(tabIds),
       createProperties: { windowId }
     });
     await chrome.tabGroups.update(groupId, {
@@ -359,7 +365,7 @@ async function groupTabIdsByLabel(
 
 const HUB_GROUPS: Record<
   HubKind,
-  { color: chrome.tabGroups.ColorEnum }
+  { color: TabGroupColor }
 > = {
   web: { color: "blue" },
   html: { color: "green" },
@@ -396,12 +402,12 @@ export async function collapseHubTabs(
     try {
       const wasCollapsed = groupId == null ? false : liveGroupsById.get(groupId)?.collapsed === true;
       if (groupId == null) {
-        groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        groupId = await chrome.tabs.group({ tabIds: nonEmptyTabIds(tabIds), createProperties: { windowId } });
         await chrome.tabGroups.update(groupId, { title: hubGroupTitle(kind), color: HUB_GROUPS[kind].color });
         registry = { ...registry, groups: { ...registry.groups, [kind]: groupId } };
         await saveRegistry(windowId, registry);
       } else if (tabIds.length) {
-        await chrome.tabs.group({ tabIds, groupId });
+        await chrome.tabs.group({ tabIds: nonEmptyTabIds(tabIds), groupId });
         await chrome.tabGroups.update(groupId, { color: HUB_GROUPS[kind].color });
       }
       const collapseReason = await collapseGroup(groupId, windowId);

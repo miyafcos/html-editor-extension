@@ -168,9 +168,7 @@ async function pruneCache(): Promise<void> {
     const stored = await chrome.storage.local.get(null);
     const excerptEntries = Object.entries(stored).filter(([key]) => key.startsWith(CACHE_PREFIX));
     const invalid = excerptEntries.filter(([, value]) => !isCachedPreview(value)).map(([key]) => key);
-    const records = excerptEntries
-      .filter(([, value]) => isCachedPreview(value))
-      .map(([key, value]) => ({ key, value }));
+    const records = excerptEntries.flatMap(([key, value]) => (isCachedPreview(value) ? [{ key, value }] : []));
     const expired = records.filter(({ value }) => now - value.fetchedAt > CACHE_TTL_MS).map(({ key }) => key);
     const current = records
       .filter(({ key }) => !expired.includes(key))

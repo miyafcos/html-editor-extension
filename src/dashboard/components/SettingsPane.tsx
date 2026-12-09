@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { recomputeGroups, saveSettings } from "../../reporthub/repo";
-import type { GroupRule, Settings } from "../../reporthub/types";
+import type { GroupRule, Settings, TabGroupColor } from "../../reporthub/types";
 import { useLibraryStore } from "../../reporthub/libraryStore";
 import css from "../dashboard.module.css";
 
-const COLORS: chrome.tabGroups.ColorEnum[] = [
+const COLORS: TabGroupColor[] = [
   "blue",
   "grey",
   "red",
@@ -25,7 +25,7 @@ export default function SettingsPane({ onStatus }: Props) {
   const [exclude, setExclude] = useState("");
   const [rules, setRules] = useState<GroupRule[]>([]);
   const [tabTitle, setTabTitle] = useState("");
-  const [tabColor, setTabColor] = useState<chrome.tabGroups.ColorEnum>("blue");
+  const [tabColor, setTabColor] = useState<TabGroupColor>("blue");
   const [autoDiscardMinutes, setAutoDiscardMinutes] = useState(20);
 
   useEffect(() => {
@@ -135,7 +135,7 @@ export default function SettingsPane({ onStatus }: Props) {
             色:{" "}
             <select
               value={tabColor}
-              onChange={(e) => setTabColor(e.target.value as chrome.tabGroups.ColorEnum)}
+              onChange={(e) => setTabColor(e.target.value as TabGroupColor)}
             >
               {COLORS.map((c) => (
                 <option key={c} value={c}>

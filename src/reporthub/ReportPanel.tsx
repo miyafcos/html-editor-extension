@@ -99,7 +99,7 @@ export function ReportPanel() {
     };
     const onUpdated = (
       _tabId: number,
-      changeInfo: chrome.tabs.TabChangeInfo,
+      changeInfo: chrome.tabs.OnUpdatedInfo,
       tab: chrome.tabs.Tab
     ) => {
       if (changeInfo.status !== "complete" && !changeInfo.url) return;

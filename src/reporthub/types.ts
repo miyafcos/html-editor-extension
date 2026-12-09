@@ -101,13 +101,16 @@ export interface GroupRule {
   group: string;
 }
 
+/** Tab group colours as Chrome names them ("blue", "red" ...). */
+export type TabGroupColor = `${chrome.tabGroups.Color}`;
+
 export interface Settings {
   /** Substring match (lowercased) against ReportEntry.key. */
   excludePatterns: string[];
   /** First matching rule wins. */
   groupRules: GroupRule[];
   tabGroupTitle: string;
-  tabGroupColor: chrome.tabGroups.ColorEnum;
+  tabGroupColor: TabGroupColor;
   /** Minutes before an inactive report tab is discarded. 0 disables automatic discard. */
   autoDiscardMinutes: number;
 }
